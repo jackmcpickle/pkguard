@@ -64,6 +64,9 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
+        // Gradle has no audit of its own; osv-scanner reads its lockfiles.
+        Manager::Gradle => parse::osv::parse_osv_scanner(stdout, file_path, manager)
+            .map_err(|_| AdvisoryError::Incomplete),
         Manager::Poetry | Manager::Pip | Manager::Pipenv => Ok(Vec::new()),
         other => {
             let parsed =
@@ -210,6 +213,58 @@ mod tests {
             .unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.findings, out.findings);
+    }
+
+    #[tokio::test]
+    async fn gradle_audits_through_osv_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("gradle.lockfile"),
+            "g:a:1.0.0=runtimeClasspath\n",
+        )
+        .unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Gradle,
+            role: Role::Primary,
+            lockfile_path: Some(tmp.path().join("gradle.lockfile")),
+            config_path: None,
+        };
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                ".",
+            ],
+            CommandOutput {
+                // osv-scanner exits 1 when it found vulnerabilities
+                code: 1,
+                stdout: r#"{"results":[{"source":{"path":"/x/gradle.lockfile"},"packages":[{
+                    "package":{"name":"g:a","version":"1.0.0"},
+                    "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad"}]}]}]}"#
+                    .into(),
+                stderr: "Scanning dir .".into(),
+            },
+        );
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &runner,
+            &cache,
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].manager, Some(Manager::Gradle));
+        assert_eq!(
+            out.findings[0].path,
+            tmp.path().join("gradle.lockfile").to_string_lossy()
+        );
     }
 
     #[tokio::test]
@@ -366,6 +421,26 @@ mod dispatch_tests {
             let findings = parse_output(manager, NPM_SHAPED, "/p/package-lock.json").unwrap();
             assert!(findings.iter().any(|f| f.code == "GHSA-aaaa-bbbb-cccc"));
         }
+    }
+
+    #[test]
+    fn gradle_reports_go_to_the_osv_parser() {
+        let stdout = r#"{"results":[{"source":{"path":"/p/gradle.lockfile","type":"lockfile"},
+            "packages":[{"package":{"name":"g:a","version":"1.0.0","ecosystem":"Maven"},
+            "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad"}],
+            "groups":[{"ids":["GHSA-aaaa-bbbb-cccc"],"max_severity":"7.5"}]}]}]}"#;
+        let findings = parse_output(Manager::Gradle, stdout, "/p/gradle.lockfile").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "GHSA-aaaa-bbbb-cccc");
+        assert_eq!(findings[0].severity, crate::findings::Severity::High);
+    }
+
+    #[test]
+    fn a_gradle_payload_without_results_is_incomplete() {
+        assert!(matches!(
+            parse_output(Manager::Gradle, "{}", "/p/gradle.lockfile"),
+            Err(AdvisoryError::Incomplete)
+        ));
     }
 
     #[test]

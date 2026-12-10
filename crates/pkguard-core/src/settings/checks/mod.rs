@@ -16,7 +16,7 @@ use crate::config::ResolvedSettings;
 use crate::discover::{DetectedManager, Project};
 use crate::findings::{Finding, FindingKind, Severity};
 use crate::fix::{ConfigEdit, ConfigFormat, SettingsFix};
-use crate::format::{bundle_config, npmrc, yaml};
+use crate::format::{bundle_config, gradle, npmrc, yaml};
 use crate::manager::{Manager, PackageManagerPin};
 use crate::policy::Preset;
 use crate::settings::ProjectFacts;
@@ -882,6 +882,123 @@ pub fn bundler_settings(
         Manager::Bundler,
     ));
     findings.extend(min_age::bundler_check(settings, cooldown, &config_path));
+    findings
+}
+
+/// One Gradle build script (settings, build, or applied `*.gradle` file),
+/// lexed once and shared by every check family that reads it.
+#[derive(Debug, Clone)]
+pub struct GradleScript {
+    pub path: std::path::PathBuf,
+    pub script: gradle::Script,
+    /// `script.code()`, computed once: most checks only search tokens.
+    pub code: String,
+}
+
+impl GradleScript {
+    #[must_use]
+    pub fn new(path: std::path::PathBuf, script: gradle::Script) -> Self {
+        let code = script.code();
+        Self { path, script, code }
+    }
+
+    fn read(path: std::path::PathBuf) -> Option<Self> {
+        let raw = std::fs::read_to_string(&path).ok()?;
+        Some(Self::new(path, gradle::Script::parse(&raw)))
+    }
+}
+
+fn is_gradle_script_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext == "gradle")
+        || name.ends_with(".gradle.kts")
+}
+
+fn is_version_catalog_name(name: &str) -> bool {
+    name.ends_with(".versions.toml")
+}
+
+/// Where the settings script is, or would be: the existing one, else the
+/// spelling that matches the root build script's DSL.
+fn gradle_settings_path(project_root: &Path) -> std::path::PathBuf {
+    let kts = project_root.join("settings.gradle.kts");
+    let groovy = project_root.join("settings.gradle");
+    if kts.is_file() {
+        kts
+    } else if groovy.is_file() || project_root.join("build.gradle").is_file() {
+        groovy
+    } else {
+        kts
+    }
+}
+
+/// The Gradle settings audit. Every finding is advice: build scripts are code
+/// and `Manager::Gradle` has no config format, so nothing here is fixable.
+pub fn gradle_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    let preset = settings.preset;
+    let settings_path = gradle_settings_path(project_root);
+    let settings_script = GradleScript::read(settings_path.clone());
+    // Every script in the build — subprojects, `buildSrc`, and applied
+    // scripts such as `dependencies.gradle` — since any of them can declare a
+    // repository or a dependency.
+    let scripts: Vec<GradleScript> =
+        crate::discover::gradle_build_files(project_root, &|name| is_gradle_script_name(name))
+            .into_iter()
+            .filter_map(GradleScript::read)
+            .collect();
+    let catalogs: Vec<(std::path::PathBuf, toml::Value)> =
+        crate::discover::gradle_build_files(project_root, &is_version_catalog_name)
+            .into_iter()
+            .filter_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                let value = toml::from_str(&raw).ok()?;
+                Some((path, value))
+            })
+            .collect();
+    let wrapper_path = project_root.join("gradle/wrapper/gradle-wrapper.properties");
+    let wrapper = std::fs::read_to_string(&wrapper_path)
+        .ok()
+        .map(|raw| gradle::parse_properties(&raw));
+    let verification_path = project_root.join("gradle/verification-metadata.xml");
+    let verification = std::fs::read_to_string(&verification_path)
+        .ok()
+        .map(|raw| gradle::verification_config(&raw));
+    let locked = manager.lockfile_path.as_deref().is_some_and(Path::is_file);
+
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile,
+        locked,
+        &lockfile_path_for(project_root, manager),
+        Manager::Gradle,
+    ));
+    findings.extend(lockfile::gradle_dynamic_versions(
+        &scripts, &catalogs, locked,
+    ));
+    findings.extend(integrity::gradle_verification(
+        verification,
+        &verification_path,
+        preset,
+    ));
+    findings.extend(pm_pin::gradle_wrapper(
+        settings.require_pm_pin,
+        wrapper.as_ref(),
+        &wrapper_path,
+        preset,
+    ));
+    findings.extend(registry::gradle_repositories_mode(
+        settings_script.as_ref(),
+        &settings_path,
+        preset,
+    ));
+    findings.extend(registry::gradle_insecure_repositories(&scripts));
+    findings.extend(registry::gradle_deprecated_repositories(&scripts, preset));
+    findings.extend(source::gradle_maven_local(&scripts, preset));
     findings
 }
 

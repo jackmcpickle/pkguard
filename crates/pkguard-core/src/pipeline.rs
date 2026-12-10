@@ -325,6 +325,13 @@ async fn run_advisories(
         if manager.role != Role::Primary || !manager.manager.ported() {
             continue;
         }
+        // Nothing for the audit to read: the run stays "not audited" and the
+        // settings audit's `lockfile.missing` says why.
+        if manager.manager.audit_requires_lockfile()
+            && !manager.lockfile_path.as_deref().is_some_and(Path::is_file)
+        {
+            continue;
+        }
         let binary = manager.manager.binary().unwrap_or_default();
         if !runner.which(binary) {
             let finding = missing_binary_finding(&project.root, manager.manager, binary);

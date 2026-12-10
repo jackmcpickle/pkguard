@@ -1,8 +1,9 @@
 use super::{fixable_finding, pin_severity, setting_finding};
-use crate::findings::Finding;
+use crate::findings::{Finding, Severity};
 use crate::fix::SettingsFix;
 use crate::manager::{Manager, PackageManagerPin};
 use crate::policy::Preset;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Does `package.json#packageManager` pin this manager acceptably?
@@ -72,6 +73,66 @@ pub fn check(
             manager,
         ),
     }]
+}
+
+/// The Gradle wrapper is Gradle's version pin: `gradlew` downloads exactly
+/// the distribution `gradle-wrapper.properties` names.
+///
+/// - no wrapper → `pm.unpinned`, under the same `require_pm_pin` switch the
+///   node managers' `packageManager` pin answers to;
+/// - no `distributionSha256Sum` → `pm.wrapper-unverified`: the download is
+///   run as the build tool without any integrity check;
+/// - a plain-http `distributionUrl` → `pm.wrapper-insecure`, always high —
+///   whoever sits on the path picks the build tool.
+///
+/// `wrapper` is the parsed properties file, `None` when it does not exist.
+#[must_use]
+pub fn gradle_wrapper(
+    required: bool,
+    wrapper: Option<&BTreeMap<String, String>>,
+    wrapper_path: &Path,
+    preset: Preset,
+) -> Vec<Finding> {
+    let Some(props) = wrapper else {
+        if !required {
+            return Vec::new();
+        }
+        return vec![setting_finding(
+            "pm.unpinned",
+            "gradle wrapper must pin the Gradle version (gradle/wrapper/gradle-wrapper.properties)",
+            pin_severity(preset),
+            wrapper_path,
+            Manager::Gradle,
+        )];
+    };
+    let mut findings = Vec::new();
+    let url = props.get("distributionUrl").map_or("", |url| url.trim());
+    if url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        findings.push(setting_finding(
+            "pm.wrapper-insecure",
+            format!("gradle wrapper distributionUrl must use https ({url})"),
+            Severity::High,
+            wrapper_path,
+            Manager::Gradle,
+        ));
+    }
+    let checksum = props
+        .get("distributionSha256Sum")
+        .map(|sum| sum.trim())
+        .filter(|sum| !sum.is_empty());
+    if checksum.is_none() {
+        findings.push(setting_finding(
+            "pm.wrapper-unverified",
+            "gradle wrapper must set distributionSha256Sum",
+            pin_severity(preset),
+            wrapper_path,
+            Manager::Gradle,
+        ));
+    }
+    findings
 }
 
 #[cfg(test)]
@@ -176,5 +237,68 @@ mod tests {
         );
         assert!(findings[0].fixable);
         assert_eq!(findings[0].fix.as_ref(), Some(&fix));
+    }
+
+    fn wrapper(raw: &str) -> BTreeMap<String, String> {
+        crate::format::gradle::parse_properties(raw)
+    }
+
+    fn gradle_codes(
+        props: Option<&BTreeMap<String, String>>,
+        preset: Preset,
+    ) -> Vec<(String, Severity)> {
+        gradle_wrapper(
+            true,
+            props,
+            Path::new("/p/gradle/wrapper/gradle-wrapper.properties"),
+            preset,
+        )
+        .into_iter()
+        .map(|f| (f.code, f.severity))
+        .collect()
+    }
+
+    #[test]
+    fn a_checksummed_https_wrapper_is_clean() {
+        let props = wrapper(
+            "distributionSha256Sum=abc123\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14-bin.zip\n",
+        );
+        assert_eq!(gradle_codes(Some(&props), Preset::Strict), Vec::new());
+    }
+
+    #[test]
+    fn no_wrapper_is_an_unpinned_gradle_unless_pins_are_not_required() {
+        assert_eq!(
+            gradle_codes(None, Preset::Standard),
+            vec![("pm.unpinned".to_string(), Severity::Info)]
+        );
+        assert_eq!(
+            gradle_wrapper(false, None, Path::new("/p"), Preset::Strict),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn an_unchecksummed_wrapper_scales_with_the_preset() {
+        let props = wrapper("distributionUrl=https\\://services.gradle.org/x.zip\n");
+        assert_eq!(
+            gradle_codes(Some(&props), Preset::Standard),
+            vec![("pm.wrapper-unverified".to_string(), Severity::Info)]
+        );
+        assert_eq!(
+            gradle_codes(Some(&props), Preset::Strict),
+            vec![("pm.wrapper-unverified".to_string(), Severity::High)]
+        );
+    }
+
+    #[test]
+    fn a_plain_http_distribution_is_always_high() {
+        let props = wrapper(
+            "distributionSha256Sum=abc\ndistributionUrl=HTTP\\://mirror.example/gradle.zip\n",
+        );
+        assert_eq!(
+            gradle_codes(Some(&props), Preset::Relaxed),
+            vec![("pm.wrapper-insecure".to_string(), Severity::High)]
+        );
     }
 }

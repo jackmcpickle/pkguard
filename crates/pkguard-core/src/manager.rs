@@ -21,6 +21,7 @@ pub enum Manager {
     Pip,
     Pipenv,
     Bundler,
+    Gradle,
 }
 
 /// Parsed `package.json#packageManager` pin, e.g. `pnpm@9.0.0`. This is the
@@ -108,7 +109,7 @@ impl PackageManagerPin {
 }
 
 impl Manager {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Npm,
         Self::Pnpm,
         Self::Yarn,
@@ -120,6 +121,7 @@ impl Manager {
         Self::Pip,
         Self::Pipenv,
         Self::Bundler,
+        Self::Gradle,
     ];
 
     #[must_use]
@@ -136,6 +138,7 @@ impl Manager {
             Self::Pip => "pip",
             Self::Pipenv => "pipenv",
             Self::Bundler => "bundler",
+            Self::Gradle => "gradle",
         }
     }
 
@@ -162,6 +165,8 @@ impl Manager {
             Self::Cargo => Some("cargo"),
             Self::Composer => Some("composer"),
             Self::Bundler => Some("bundle-audit"),
+            // Gradle has no audit of its own; osv-scanner reads its lockfiles.
+            Self::Gradle => Some("osv-scanner"),
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -177,6 +182,19 @@ impl Manager {
             Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
             Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
+            // Recursive because a multi-project build keeps one gradle.lockfile
+            // per subproject and verification metadata under `gradle/`. The
+            // parser keeps only Gradle sources, so other ecosystems' lockfiles
+            // in the tree are not reported twice.
+            Self::Gradle => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                ".",
+            ]),
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -192,6 +210,10 @@ impl Manager {
             Self::Cargo => &["Cargo.lock"],
             Self::Composer => &["composer.lock"],
             Self::Bundler => &["Gemfile.lock"],
+            // Verification metadata lists every resolved component with its
+            // checksum and fails the build on anything else, so it pins the
+            // resolved set as firmly as a lockfile does.
+            Self::Gradle => &["gradle.lockfile", "gradle/verification-metadata.xml"],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
     }
@@ -207,8 +229,28 @@ impl Manager {
             Self::Cargo => &[".cargo/config.toml", ".cargo/config"],
             Self::Composer => &["composer.json"],
             Self::Bundler => &[".bundle/config"],
+            Self::Gradle => &[
+                "settings.gradle.kts",
+                "settings.gradle",
+                "build.gradle.kts",
+                "build.gradle",
+                "gradle.properties",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "gradle/libs.versions.toml",
+            ],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
+    }
+
+    /// True when the live audit has nothing to read without a lockfile, so a
+    /// project lacking one is left unaudited rather than reported incomplete.
+    /// `lockfile.missing` already says what is wrong. osv-scanner exits 128
+    /// ("no packages found") on a Gradle build with neither a lockfile nor
+    /// verification metadata, which would otherwise turn every unlocked
+    /// Gradle project into an exit-2 run.
+    #[must_use]
+    pub const fn audit_requires_lockfile(self) -> bool {
+        matches!(self, Self::Gradle)
     }
 
     /// True once this manager's settings checks and advisory parser are ported
@@ -242,6 +284,7 @@ impl Manager {
                 | Self::Cargo
                 | Self::Composer
                 | Self::Bundler
+                | Self::Gradle
         )
     }
 
@@ -256,7 +299,9 @@ impl Manager {
             Self::Bun | Self::Uv | Self::Cargo => Some(ConfigFormat::Toml),
             Self::Composer => Some(ConfigFormat::Json),
             Self::Bundler => Some(ConfigFormat::BundleConfig),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // Gradle's settings live in build scripts, which are programs;
+            // `--fix` does not rewrite code, so every Gradle finding is advice.
+            Self::Gradle | Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
 
@@ -303,6 +348,8 @@ impl Manager {
             Self::Bundler => Some(".bundle/config"),
             // uv's write target depends on which config exists; see write_target
             Self::Uv => None,
+            // build scripts are code; see config_format
+            Self::Gradle => None,
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -369,7 +416,8 @@ mod tests {
         for m in Manager::ALL {
             assert_eq!(Manager::from_name(m.name()), Some(m));
         }
-        assert_eq!(Manager::from_name("maven"), None);
+        assert_eq!(Manager::from_name("gradle"), Some(Manager::Gradle));
+        assert_eq!(Manager::from_name("gradlew"), None);
     }
 
     #[test]
@@ -452,6 +500,36 @@ mod tests {
     #[test]
     fn bundler_audits_via_bundle_audit_binary() {
         assert_eq!(Manager::Bundler.binary(), Some("bundle-audit"));
+    }
+
+    #[test]
+    fn gradle_audits_via_osv_scanner_and_is_never_written() {
+        assert_eq!(Manager::Gradle.binary(), Some("osv-scanner"));
+        assert_eq!(
+            Manager::Gradle.audit_argv(),
+            Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                "."
+            ])
+        );
+        assert_eq!(Manager::Gradle.config_format(), None);
+        assert_eq!(Manager::Gradle.write_target(Path::new("/p")), None);
+        assert!(Manager::Gradle.audit_requires_lockfile());
+        assert!(!Manager::Npm.audit_requires_lockfile());
+        assert!(Manager::Gradle.ported());
+        assert_eq!(
+            Manager::Gradle.lockfile_required_message().unwrap(),
+            "gradle.lockfile or gradle/verification-metadata.xml is required"
+        );
+        assert_eq!(
+            Manager::Gradle.default_lockfile_path(Path::new("/p")),
+            Some(PathBuf::from("/p/gradle.lockfile"))
+        );
     }
 
     #[test]
