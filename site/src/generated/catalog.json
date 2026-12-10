@@ -318,6 +318,41 @@
       ],
       "writeConfigName": ".bundle/config",
       "ported": true
+    },
+    {
+      "name": "swiftpm",
+      "kind": "config",
+      "binary": "osv-scanner",
+      "auditArgv": [
+        "osv-scanner",
+        "scan",
+        "source",
+        "--format",
+        "json",
+        "--lockfile"
+      ],
+      "lockfileNames": [
+        "Package.resolved"
+      ],
+      "configNames": [
+        "Package.swift"
+      ],
+      "writeConfigName": null,
+      "ported": true
+    },
+    {
+      "name": "cocoapods",
+      "kind": "config",
+      "binary": null,
+      "auditArgv": null,
+      "lockfileNames": [
+        "Podfile.lock"
+      ],
+      "configNames": [
+        "Podfile"
+      ],
+      "writeConfigName": null,
+      "ported": true
     }
   ],
   "presetDefaults": {

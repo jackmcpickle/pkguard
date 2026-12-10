@@ -64,7 +64,12 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
-        Manager::Poetry | Manager::Pip | Manager::Pipenv => Ok(Vec::new()),
+        // osv-scanner's report has its own shape, and its alias groups are
+        // what keep one vulnerability from becoming two findings.
+        Manager::SwiftPm => parse::osv::parse_osv_scanner(stdout, file_path, manager)
+            .map_err(|_| AdvisoryError::Incomplete),
+        // No audit command (see `Manager::audit_argv`), so nothing to parse.
+        Manager::Poetry | Manager::Pip | Manager::Pipenv | Manager::Cocoapods => Ok(Vec::new()),
         other => {
             let parsed =
                 parse::generic::parse_stdout(stdout).map_err(|_| AdvisoryError::Incomplete)?;
@@ -75,6 +80,18 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
+    }
+}
+
+/// A lockfile path as osv-scanner's `--lockfile` reads it. A `:` in the value
+/// would be taken as a `parser:path` prefix, so a path holding one gets the
+/// documented leading `:` (empty parser: infer it from the file name).
+fn lockfile_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.contains(':') {
+        format!(":{raw}")
+    } else {
+        raw.into_owned()
     }
 }
 
@@ -126,7 +143,19 @@ pub async fn run_manager_advisories(
             from_cache: false,
         });
     };
-    let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+    let mut argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+    if manager.manager.audit_appends_lockfile() {
+        // No lockfile, nothing to scan. A package with only local
+        // dependencies never gets one; one that should have one already
+        // reports `lockfile.missing` (high), so the gap is not silent.
+        let Some(lockfile) = manager.lockfile_path.as_deref().filter(|p| p.is_file()) else {
+            return Ok(AdvisoryOutcome {
+                findings: Vec::new(),
+                from_cache: false,
+            });
+        };
+        argv.push(lockfile_arg(lockfile));
+    }
     let output = runner
         .run(&argv, project_root)
         .await
@@ -210,6 +239,96 @@ mod tests {
             .unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.findings, out.findings);
+    }
+
+    const OSV_JSON: &str = r#"{"results":[{"source":{"path":"/x/Package.resolved","type":"lockfile"},
+        "packages":[{"package":{"name":"github.com/apple/swift-nio","version":"2.40.0","ecosystem":"SwiftURL"},
+        "vulnerabilities":[{"id":"GHSA-7fj7-39wj-c64f","aliases":["CVE-2022-3215"],"summary":"SwiftNIO vulnerable to Improper Neutralization of CRLF Sequences in HTTP Headers",
+          "affected":[{"package":{"ecosystem":"SwiftURL","name":"github.com/apple/swift-nio"},
+            "ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"2.29.1"},{"introduced":"2.30.0"},{"fixed":"2.39.1"},{"introduced":"2.40.0"},{"fixed":"2.42.0"}]}]}],
+          "database_specific":{"severity":"MODERATE"}},
+          {"id":"CVE-2022-3215","aliases":["GHSA-7fj7-39wj-c64f"]}],
+        "groups":[{"ids":["CVE-2022-3215","GHSA-7fj7-39wj-c64f"],"max_severity":"5.3"}]}]}]}"#;
+
+    #[tokio::test]
+    async fn swiftpm_audits_its_lockfile_with_osv_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile = tmp.path().join("App.xcodeproj/Package.resolved");
+        fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+        fs::write(&lockfile, "{}").unwrap();
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: Some(lockfile.clone()),
+            config_path: None,
+        };
+        let lockfile_arg = lockfile.to_string_lossy().into_owned();
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--lockfile",
+                &lockfile_arg,
+            ],
+            CommandOutput {
+                code: 1,
+                stdout: OSV_JSON.into(),
+                stderr: "Scanned Package.resolved file and found 3 packages".into(),
+            },
+        );
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &runner,
+            &cache,
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
+        let f = &out.findings[0];
+        assert_eq!(f.code, "GHSA-7fj7-39wj-c64f");
+        assert_eq!(f.severity, crate::findings::Severity::Moderate);
+        assert_eq!(f.fix_version.as_deref(), Some("2.42.0"));
+        assert_eq!(f.path, lockfile_arg);
+    }
+
+    #[tokio::test]
+    async fn swiftpm_without_a_lockfile_runs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: None,
+        };
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &CannedRunner::new(),
+            &AdvisoryCache::new(tmp.path().join("cache")),
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        // A spawn would have failed: CannedRunner knows no argv.
+        assert_eq!(out.findings, Vec::new());
+    }
+
+    #[test]
+    fn a_lockfile_path_with_a_colon_is_not_read_as_a_parser_prefix() {
+        assert_eq!(
+            lockfile_arg(Path::new("/a/Package.resolved")),
+            "/a/Package.resolved"
+        );
+        assert_eq!(
+            lockfile_arg(Path::new("/my:projects/Package.resolved")),
+            ":/my:projects/Package.resolved"
+        );
     }
 
     #[tokio::test]

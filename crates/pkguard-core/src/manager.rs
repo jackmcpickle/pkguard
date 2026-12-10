@@ -21,6 +21,8 @@ pub enum Manager {
     Pip,
     Pipenv,
     Bundler,
+    SwiftPm,
+    Cocoapods,
 }
 
 /// Parsed `package.json#packageManager` pin, e.g. `pnpm@9.0.0`. This is the
@@ -108,7 +110,7 @@ impl PackageManagerPin {
 }
 
 impl Manager {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Npm,
         Self::Pnpm,
         Self::Yarn,
@@ -120,6 +122,8 @@ impl Manager {
         Self::Pip,
         Self::Pipenv,
         Self::Bundler,
+        Self::SwiftPm,
+        Self::Cocoapods,
     ];
 
     #[must_use]
@@ -136,6 +140,8 @@ impl Manager {
             Self::Pip => "pip",
             Self::Pipenv => "pipenv",
             Self::Bundler => "bundler",
+            Self::SwiftPm => "swiftpm",
+            Self::Cocoapods => "cocoapods",
         }
     }
 
@@ -150,7 +156,8 @@ impl Manager {
         matches!(self, Self::Poetry | Self::Pip | Self::Pipenv)
     }
 
-    /// Binary checked at preflight; for bundler this is the audit tool itself.
+    /// Binary checked at preflight; for bundler and swiftpm this is the audit
+    /// tool itself. `None` means there is no live audit to run.
     #[must_use]
     pub const fn binary(self) -> Option<&'static str> {
         match self {
@@ -162,7 +169,11 @@ impl Manager {
             Self::Cargo => Some("cargo"),
             Self::Composer => Some("composer"),
             Self::Bundler => Some("bundle-audit"),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            Self::SwiftPm => Some("osv-scanner"),
+            // osv-scanner reads Podfile.lock, but OSV has no CocoaPods
+            // ecosystem to match it against, so every pod would come back
+            // clean. No audit beats a false clean bill of health.
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
         }
     }
 
@@ -177,8 +188,27 @@ impl Manager {
             Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
             Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // The lockfile path is appended at run time; see
+            // `audit_appends_lockfile`.
+            Self::SwiftPm => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--lockfile",
+            ]),
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
         }
+    }
+
+    /// True when `audit_argv` ends in a flag that takes the detected lockfile
+    /// path. osv-scanner audits a file, not a directory, and an Xcode
+    /// project's `Package.resolved` sits several levels below the project
+    /// root, so no static argv can name it.
+    #[must_use]
+    pub const fn audit_appends_lockfile(self) -> bool {
+        matches!(self, Self::SwiftPm)
     }
 
     #[must_use]
@@ -192,6 +222,8 @@ impl Manager {
             Self::Cargo => &["Cargo.lock"],
             Self::Composer => &["composer.lock"],
             Self::Bundler => &["Gemfile.lock"],
+            Self::SwiftPm => &["Package.resolved"],
+            Self::Cocoapods => &["Podfile.lock"],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
     }
@@ -207,6 +239,10 @@ impl Manager {
             Self::Cargo => &[".cargo/config.toml", ".cargo/config"],
             Self::Composer => &["composer.json"],
             Self::Bundler => &[".bundle/config"],
+            // An Xcode project with no Package.swift declares its packages in
+            // `*.xcodeproj/project.pbxproj`; discovery records that path.
+            Self::SwiftPm => &["Package.swift"],
+            Self::Cocoapods => &["Podfile"],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
     }
@@ -242,6 +278,8 @@ impl Manager {
                 | Self::Cargo
                 | Self::Composer
                 | Self::Bundler
+                | Self::SwiftPm
+                | Self::Cocoapods
         )
     }
 
@@ -256,7 +294,9 @@ impl Manager {
             Self::Bun | Self::Uv | Self::Cargo => Some(ConfigFormat::Toml),
             Self::Composer => Some(ConfigFormat::Json),
             Self::Bundler => Some(ConfigFormat::BundleConfig),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // Package.swift is Swift and a Podfile is Ruby: code, not config,
+            // so nothing pkguard reports about them is fixable.
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::SwiftPm | Self::Cocoapods => None,
         }
     }
 
@@ -303,7 +343,7 @@ impl Manager {
             Self::Bundler => Some(".bundle/config"),
             // uv's write target depends on which config exists; see write_target
             Self::Uv => None,
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::SwiftPm | Self::Cocoapods => None,
         }
     }
 
@@ -455,6 +495,26 @@ mod tests {
     }
 
     #[test]
+    fn swift_managers_are_unwritable_and_only_swiftpm_audits() {
+        for m in [Manager::SwiftPm, Manager::Cocoapods] {
+            assert_eq!(m.config_format(), None);
+            assert_eq!(m.write_target(std::path::Path::new("/p")), None);
+            assert!(m.ported());
+        }
+        assert_eq!(Manager::SwiftPm.binary(), Some("osv-scanner"));
+        assert!(Manager::SwiftPm.audit_appends_lockfile());
+        assert_eq!(Manager::Cocoapods.binary(), None);
+        assert_eq!(Manager::Cocoapods.audit_argv(), None);
+        assert!(!Manager::Npm.audit_appends_lockfile());
+        assert_eq!(
+            Manager::SwiftPm.lockfile_required_message().unwrap(),
+            "Package.resolved is required"
+        );
+        assert_eq!(Manager::from_name("swiftpm"), Some(Manager::SwiftPm));
+        assert_eq!(Manager::from_name("cocoapods"), Some(Manager::Cocoapods));
+    }
+
+    #[test]
     fn bun_has_two_lockfile_names() {
         assert_eq!(Manager::Bun.lockfile_names(), &["bun.lock", "bun.lockb"]);
     }
@@ -487,6 +547,17 @@ mod tests {
             (
                 Manager::Composer,
                 vec!["composer", "audit", "--format", "json", "--locked"],
+            ),
+            (
+                Manager::SwiftPm,
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "--lockfile",
+                ],
             ),
         ];
         for (m, argv) in expect {

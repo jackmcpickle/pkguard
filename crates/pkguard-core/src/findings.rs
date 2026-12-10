@@ -81,7 +81,7 @@ pub struct Finding {
 pub mod codes {
     /// Frozen semantic contract shared with the TS version; advisory findings
     /// additionally use their upstream advisory id as the code.
-    pub const STATIC_FINDING_CODES: [&str; 41] = [
+    pub const STATIC_FINDING_CODES: [&str; 44] = [
         "advisory.unknown",
         "agentic.cache-disabled",
         "audit.blocking-disabled",
@@ -95,6 +95,7 @@ pub mod codes {
         "layout.shamefully-hoist",
         "lockfile.leftover",
         "lockfile.missing",
+        "lockfile.out-of-sync",
         "lockfile.run-verify",
         "lockfile.trust-bypass",
         "min-age.disabled",
@@ -121,8 +122,10 @@ pub mod codes {
         "scripts.pin-missing",
         "scripts.unrestricted",
         "source-fallback.enabled",
+        "source.branch-ref",
         "source.git-unrestricted",
         "source.non-registry",
+        "source.unversioned",
     ];
 }
 
@@ -166,6 +169,7 @@ mod tests {
             "layout.shamefully-hoist",
             "lockfile.leftover",
             "lockfile.missing",
+            "lockfile.out-of-sync",
             "lockfile.run-verify",
             "lockfile.trust-bypass",
             "min-age.disabled",
@@ -192,8 +196,10 @@ mod tests {
             "scripts.pin-missing",
             "scripts.unrestricted",
             "source-fallback.enabled",
+            "source.branch-ref",
             "source.git-unrestricted",
             "source.non-registry",
+            "source.unversioned",
         ];
         assert_eq!(codes::STATIC_FINDING_CODES, expected);
     }

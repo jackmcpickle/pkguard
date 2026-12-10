@@ -99,7 +99,8 @@ Command reference: https://pkguard.dev/docs/commands/scan
 ## Supported package managers
 
 pkguard has full settings checks and a native audit for: **npm, pnpm, yarn,
-bun, uv, cargo, composer, bundler**.
+bun, uv, cargo, composer, bundler**. **swiftpm** has settings checks and an
+audit through osv-scanner; **cocoapods** has settings checks only.
 
 It detects but does not yet fully check: **poetry, pip, pipenv**.
 
@@ -110,6 +111,7 @@ By language:
 - Rust: cargo
 - PHP: composer
 - Ruby: bundler
+- Swift: swiftpm, cocoapods
 
 Each manager maps to its own lockfile, config file, and audit command. For
 example npm uses `package-lock.json`, `.npmrc`, and `npm audit --json`; pnpm
@@ -193,7 +195,8 @@ managers themselves when they fetch advisories, and `--no-audit` turns that off.
 
 **Which managers does it support?**
 npm, pnpm, yarn, bun, uv, cargo, composer, and bundler are fully supported.
-poetry, pip, and pipenv are detected only.
+swiftpm has settings checks and an osv-scanner audit; cocoapods has settings
+checks only. poetry, pip, and pipenv are detected only.
 
 **How do I use it in CI?**
 Run `pkguard scan . --preset strict --format json`. The JSON output is stable

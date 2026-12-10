@@ -5,17 +5,19 @@ const LANGUAGE_BY_MANAGER: Record<string, string> = {
     bun: "JavaScript",
     bundler: "Ruby",
     cargo: "Rust",
+    cocoapods: "Swift",
     composer: "PHP",
     npm: "JavaScript",
     pip: "Python",
     pipenv: "Python",
     pnpm: "JavaScript",
     poetry: "Python",
+    swiftpm: "Swift",
     uv: "Python",
     yarn: "JavaScript",
 };
 
-const LANGUAGE_ORDER = ["JavaScript", "Python", "Rust", "PHP", "Ruby"] as const;
+const LANGUAGE_ORDER = ["JavaScript", "Python", "Rust", "PHP", "Ruby", "Swift"] as const;
 
 const grouped = LANGUAGE_ORDER.map((language) => ({
     language,
@@ -45,7 +47,7 @@ const detectOnlyNames = MANAGER_DOCS.filter((manager) => !manager.ported).map(
         <h2
             class="max-w-[18ch] text-3xl leading-tight font-normal tracking-tight md:text-5xl md:leading-[1.1]"
         >
-            JavaScript, Python, Rust, PHP, Ruby.
+            JavaScript, Python, Rust, PHP, Ruby, Swift.
         </h2>
         <p class="mt-6 max-w-[48ch] text-base leading-6 text-body">
             The package managers pkguard looks for under each root.

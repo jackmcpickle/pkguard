@@ -51,6 +51,8 @@ pub fn audit_manager_settings(
             Manager::Cargo => checks::cargo_settings(project_root, manager, settings),
             Manager::Composer => checks::composer_settings(project_root, manager, settings),
             Manager::Bundler => checks::bundler_settings(project_root, manager, settings),
+            Manager::SwiftPm => checks::swiftpm_settings(project_root, manager, settings),
+            Manager::Cocoapods => checks::cocoapods_settings(project_root, manager, settings),
             Manager::Poetry | Manager::Pip | Manager::Pipenv => {
                 vec![checks::python_not_uv(project_root, manager.manager)]
             }
@@ -823,6 +825,279 @@ registry: https://registry.npmjs.org/
         );
     }
 
+    const SWIFT_MANIFEST: &str = r#"// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.40.0"),
+    ]
+)
+"#;
+
+    const SWIFT_RESOLVED_V3: &str = r#"{
+  "originHash" : "1b2c",
+  "pins" : [
+    {
+      "identity" : "swift-nio",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-nio.git",
+      "state" : { "revision" : "fc63f0cf4e55a4597407a9fc95b16a2bc44b4982", "version" : "2.65.0" }
+    }
+  ],
+  "version" : 3
+}"#;
+
+    fn swiftpm_fixture(manifest: &str, resolved: Option<&str>) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("Package.swift"), manifest).unwrap();
+        if let Some(resolved) = resolved {
+            fs::write(root.join("Package.resolved"), resolved).unwrap();
+        }
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn swiftpm_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: root
+                .join("Package.resolved")
+                .exists()
+                .then(|| root.join("Package.resolved")),
+            config_path: Some(root.join("Package.swift")),
+        }
+    }
+
+    #[test]
+    fn compliant_swiftpm_package_is_clean() {
+        let fx = swiftpm_fixture(SWIFT_MANIFEST, Some(SWIFT_RESOLVED_V3));
+        assert_eq!(
+            audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm"),
+            Vec::<Finding>::new()
+        );
+        assert_eq!(
+            audit_preset(
+                &fx,
+                &swiftpm_manager(&fx.root),
+                "swiftpm",
+                "preset = \"strict\""
+            ),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn swiftpm_without_a_resolved_file_is_lockfile_missing() {
+        let fx = swiftpm_fixture(SWIFT_MANIFEST, None);
+        let findings = audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm");
+        assert_eq!(codes(&findings), vec!["lockfile.missing"]);
+        assert_eq!(findings[0].message, "Package.resolved is required");
+        assert_eq!(
+            findings[0].path,
+            fx.root.join("Package.resolved").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_package_with_only_local_dependencies_needs_no_resolved_file() {
+        let fx = swiftpm_fixture(
+            "let package = Package(name: \"Feature\", dependencies: [.package(path: \"../Core\")])\n",
+            None,
+        );
+        assert_eq!(
+            audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn swiftpm_branch_revision_and_plaintext_sources_are_flagged() {
+        let fx = swiftpm_fixture(
+            r#"let package = Package(name: "Demo", dependencies: [
+    .package(url: "https://github.com/a/tracking.git", branch: "main"),
+    .package(url: "http://git.example.com/b/plain.git", from: "1.0.0"),
+])
+"#,
+            Some(
+                r#"{"pins":[
+                {"identity":"tracking","kind":"remoteSourceControl","location":"https://github.com/a/tracking.git",
+                 "state":{"branch":"main","revision":"abc"}},
+                {"identity":"plain","kind":"remoteSourceControl","location":"http://git.example.com/b/plain.git",
+                 "state":{"revision":"def","version":"1.2.0"}},
+                {"identity":"transitive","kind":"remoteSourceControl","location":"git://example.com/t.git",
+                 "state":{"revision":"0123"}}
+                ],"version":2}"#,
+            ),
+        );
+        let findings = audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "registry.unpinned",
+                "registry.unpinned",
+                "source.branch-ref",
+                "source.unversioned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("source.branch-ref").severity, Severity::Moderate);
+        assert!(by_code("source.branch-ref").message.contains("tracking"));
+        assert_eq!(
+            by_code("source.branch-ref").path,
+            fx.root.join("Package.swift").to_string_lossy()
+        );
+        let unversioned = by_code("source.unversioned");
+        assert_eq!(unversioned.severity, Severity::Info);
+        assert!(unversioned.message.ends_with("tracking, transitive"));
+        // The declared plaintext URL is reported against the manifest, the
+        // transitive one against the lockfile — each once.
+        let plaintext: Vec<(&str, &str)> = findings
+            .iter()
+            .filter(|f| f.code == "registry.unpinned")
+            .map(|f| (f.path.as_str(), f.message.as_str()))
+            .collect();
+        assert_eq!(plaintext.len(), 2);
+        assert!(plaintext[0].0.ends_with("Package.swift"));
+        assert!(plaintext[0]
+            .1
+            .contains("http://git.example.com/b/plain.git"));
+        assert!(plaintext[1].0.ends_with("Package.resolved"));
+        assert!(plaintext[1].1.contains("git://example.com/t.git"));
+        assert!(findings
+            .iter()
+            .all(|f| f.severity != Severity::High || f.code == "registry.unpinned"));
+
+        let strict = audit_preset(
+            &fx,
+            &swiftpm_manager(&fx.root),
+            "swiftpm",
+            "preset = \"strict\"",
+        );
+        let by_code = |c: &str| strict.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("source.branch-ref").severity, Severity::High);
+        assert_eq!(by_code("source.unversioned").severity, Severity::Moderate);
+    }
+
+    #[test]
+    fn an_xcode_project_is_audited_from_its_pbxproj() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let proj = root.join("App.xcodeproj");
+        fs::create_dir_all(proj.join("project.xcworkspace/xcshareddata/swiftpm")).unwrap();
+        fs::write(
+            proj.join("project.pbxproj"),
+            "\t\tA /* XCRemoteSwiftPackageReference \"lottie-spm\" */ = {\n\t\t\tisa = XCRemoteSwiftPackageReference;\n\t\t\trepositoryURL = \"https://github.com/airbnb/lottie-spm\";\n\t\t\trequirement = {\n\t\t\t\tbranch = main;\n\t\t\t\tkind = branch;\n\t\t\t};\n\t\t};\n",
+        )
+        .unwrap();
+        let resolved = proj.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved");
+        fs::write(
+            &resolved,
+            r#"{"pins":[{"identity":"lottie-spm","kind":"remoteSourceControl",
+                "location":"https://github.com/airbnb/lottie-spm","state":{"branch":"main","revision":"abc"}}],"version":2}"#,
+        )
+        .unwrap();
+        let fx = Fixture { _tmp: tmp, root };
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: Some(resolved.clone()),
+            config_path: Some(proj.join("project.pbxproj")),
+        };
+        let findings = audit_named(&fx, &manager, "swiftpm");
+        assert_eq!(
+            codes(&findings),
+            vec!["source.branch-ref", "source.unversioned"]
+        );
+        assert_eq!(
+            findings[1].path,
+            resolved.to_string_lossy(),
+            "unversioned pins point at the embedded lockfile"
+        );
+        // Without the lockfile, the declared package still demands one.
+        fs::remove_file(&resolved).unwrap();
+        let manager = DetectedManager {
+            lockfile_path: None,
+            ..manager
+        };
+        assert!(codes(&audit_named(&fx, &manager, "swiftpm")).contains(&"lockfile.missing"));
+    }
+
+    const PODFILE_OK: &str = "source 'https://cdn.cocoapods.org/'\nplatform :ios, '15.0'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.8'\n  pod 'Kit', :git => 'https://github.com/o/kit.git', :tag => '1.0.0'\nend\n";
+    const PODFILE_LOCK_OK: &str = "PODS:\n  - Alamofire (5.8.1)\n  - Kit (1.0.0)\n\nDEPENDENCIES:\n  - Alamofire (~> 5.8)\n  - \"Kit (from `https://github.com/o/kit.git`, tag `1.0.0`)\"\n\nSPEC REPOS:\n  trunk:\n    - Alamofire\n\nPODFILE CHECKSUM: abc\n\nCOCOAPODS: 1.15.2\n";
+
+    fn cocoapods_fixture(podfile: &str, lock: Option<&str>) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("Podfile"), podfile).unwrap();
+        if let Some(lock) = lock {
+            fs::write(root.join("Podfile.lock"), lock).unwrap();
+        }
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn cocoapods_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Cocoapods,
+            role: Role::Primary,
+            lockfile_path: root
+                .join("Podfile.lock")
+                .exists()
+                .then(|| root.join("Podfile.lock")),
+            config_path: Some(root.join("Podfile")),
+        }
+    }
+
+    #[test]
+    fn compliant_cocoapods_app_is_clean() {
+        let fx = cocoapods_fixture(PODFILE_OK, Some(PODFILE_LOCK_OK));
+        assert_eq!(
+            audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn cocoapods_weak_settings_are_findings() {
+        let fx = cocoapods_fixture(
+            "source 'http://specs.example.com/Specs.git'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.8'\n  pod 'Kit', :git => 'https://github.com/o/kit.git', :tag => '1.0.0'\n  pod 'Edge', :git => 'https://github.com/o/edge.git', :branch => 'main'\nend\n",
+            Some(PODFILE_LOCK_OK),
+        );
+        let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "lockfile.out-of-sync",
+                "registry.unpinned",
+                "source.branch-ref",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert!(by_code("lockfile.out-of-sync").message.ends_with(": Edge"));
+        assert_eq!(by_code("lockfile.out-of-sync").severity, Severity::Moderate);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::High);
+        assert!(by_code("source.branch-ref").message.ends_with(": Edge"));
+        assert!(findings.iter().all(|f| !f.fixable && f.fix.is_none()));
+    }
+
+    #[test]
+    fn a_podfile_without_a_source_or_lock() {
+        let fx = cocoapods_fixture("target 'App' do\n  pod 'Alamofire'\nend\n", None);
+        let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
+        assert_eq!(
+            codes(&findings),
+            vec!["lockfile.missing", "registry.unpinned"]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(
+            by_code("lockfile.missing").message,
+            "Podfile.lock is required"
+        );
+        // Relying on the default trunk is a pin finding, like any registry.
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
+    }
+
     fn audit_preset(
         fx: &Fixture,
         manager: &DetectedManager,
@@ -1241,6 +1516,33 @@ registry: https://registry.npmjs.org/
             "poetry",
         ));
 
+        all.extend(collect_swift_settings_findings());
+        all
+    }
+
+    /// The Swift managers' part of the sweep below.
+    fn collect_swift_settings_findings() -> Vec<Finding> {
+        let mut all = Vec::new();
+        let swiftpm = swiftpm_fixture(
+            "let package = Package(dependencies: [.package(url: \"http://x/y.git\", branch: \"main\")])\n",
+            None,
+        );
+        all.extend(audit_named(
+            &swiftpm,
+            &swiftpm_manager(&swiftpm.root),
+            "swiftpm",
+        ));
+
+        let cocoapods = cocoapods_fixture(
+            "pod 'A', :git => 'git://x/a.git'\n",
+            Some("DEPENDENCIES:\n  - B\n"),
+        );
+        all.extend(audit_named(
+            &cocoapods,
+            &cocoapods_manager(&cocoapods.root),
+            "cocoapods",
+        ));
+
         all
     }
 
@@ -1425,6 +1727,9 @@ registry: https://registry.npmjs.org/
             "cache.path-committed",
             "advisory.unknown",
             "agentic.cache-disabled",
+            "source.branch-ref",
+            "source.unversioned",
+            "lockfile.out-of-sync",
         ];
         let findings = collect_settings_findings();
         let seen: Vec<&str> = findings
@@ -1455,6 +1760,14 @@ registry: https://registry.npmjs.org/
         assert!(
             seen.contains(&"min-age.exclude-all"),
             "sweep must emit min-age.exclude-all"
+        );
+        assert!(
+            seen.contains(&"source.branch-ref"),
+            "sweep must emit source.branch-ref"
+        );
+        assert!(
+            seen.contains(&"lockfile.out-of-sync"),
+            "sweep must emit lockfile.out-of-sync"
         );
         for finding in findings
             .iter()

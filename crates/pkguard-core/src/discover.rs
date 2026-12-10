@@ -27,7 +27,7 @@ pub struct Project {
     pub managers: Vec<DetectedManager>,
 }
 
-const SKIP_DIRS: [&str; 9] = [
+const SKIP_DIRS: [&str; 14] = [
     "node_modules",
     ".git",
     "dist",
@@ -37,7 +37,20 @@ const SKIP_DIRS: [&str; 9] = [
     "vendor",
     "__pycache__",
     ".pnpm-store",
+    // Swift and CocoaPods build output and fetched dependencies: SwiftPM's
+    // checkouts, Xcode's build products, installed pods, Carthage checkouts,
+    // and the Xcode workspace SwiftPM generates for a package.
+    ".build",
+    "DerivedData",
+    "Pods",
+    "Carthage",
+    ".swiftpm",
 ];
+
+/// Xcode bundle directories. They hold project metadata (including an
+/// embedded `Package.resolved`), never a project of their own, so discovery
+/// reads into them from the directory that holds them and never walks them.
+const XCODE_BUNDLES: [&str; 2] = [".xcodeproj", ".xcworkspace"];
 
 const NESTED_CONFIGS: [&str; 8] = [
     ".npmrc",
@@ -50,7 +63,7 @@ const NESTED_CONFIGS: [&str; 8] = [
     "composer.json",
 ];
 
-const NESTED_PM_MARKER_FILES: [&str; 9] = [
+const NESTED_PM_MARKER_FILES: [&str; 12] = [
     "Cargo.lock",
     "Cargo.toml",
     "Gemfile",
@@ -60,9 +73,12 @@ const NESTED_PM_MARKER_FILES: [&str; 9] = [
     "composer.json",
     "composer.lock",
     "poetry.lock",
+    "Package.swift",
+    "Podfile",
+    "Podfile.lock",
 ];
 
-const ROOT_PM_FILES: [&str; 20] = [
+const ROOT_PM_FILES: [&str; 23] = [
     "package.json",
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -83,6 +99,9 @@ const ROOT_PM_FILES: [&str; 20] = [
     "Gemfile.lock",
     "composer.json",
     "composer.lock",
+    "Package.swift",
+    "Podfile",
+    "Podfile.lock",
 ];
 
 fn dir_names(dir: &Path) -> BTreeSet<String> {
@@ -129,6 +148,7 @@ fn has_root_pm_markers(dir: &Path, names: &BTreeSet<String>) -> bool {
         || has_tool_table(dir, "uv")
         || has_tool_table(dir, "poetry")
         || has_project_table(dir)
+        || has_xcode_swiftpm(dir, names)
 }
 
 fn has_nested_config(dir: &Path, names: &BTreeSet<String>) -> bool {
@@ -137,6 +157,45 @@ fn has_nested_config(dir: &Path, names: &BTreeSet<String>) -> bool {
         || has_requirements_txt(names)
         || has_tool_table(dir, "poetry")
         || has_project_table(dir)
+        || has_xcode_swiftpm(dir, names)
+}
+
+fn names_with_suffix<'a>(
+    names: &'a BTreeSet<String>,
+    suffix: &'a str,
+) -> impl Iterator<Item = &'a String> + 'a {
+    names.iter().filter(move |name| name.ends_with(suffix))
+}
+
+/// The `Package.resolved` Xcode keeps for an app with no `Package.swift`.
+///
+/// Xcode writes it inside the workspace when one is open (a `CocoaPods` app is
+/// always opened through its workspace), else inside the project's embedded
+/// workspace, so a workspace's file wins.
+fn xcode_package_resolved(dir: &Path, names: &BTreeSet<String>) -> Option<PathBuf> {
+    let in_workspace = names_with_suffix(names, ".xcworkspace")
+        .map(|ws| dir.join(ws).join("xcshareddata/swiftpm/Package.resolved"));
+    let in_project = names_with_suffix(names, ".xcodeproj").map(|proj| {
+        dir.join(proj)
+            .join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+    });
+    in_workspace.chain(in_project).find(|path| path.is_file())
+}
+
+/// The first `project.pbxproj` here that adds a remote Swift package — an
+/// app that uses `SwiftPM` but has not resolved (or committed) it yet.
+fn xcode_pbxproj_with_packages(dir: &Path, names: &BTreeSet<String>) -> Option<PathBuf> {
+    names_with_suffix(names, ".xcodeproj")
+        .map(|proj| dir.join(proj).join("project.pbxproj"))
+        .find(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|raw| raw.contains("XCRemoteSwiftPackageReference"))
+        })
+}
+
+fn has_xcode_swiftpm(dir: &Path, names: &BTreeSet<String>) -> bool {
+    xcode_package_resolved(dir, names).is_some()
+        || xcode_pbxproj_with_packages(dir, names).is_some()
 }
 
 fn ignore_matcher(root: &Path) -> IncrementalIgnore {
@@ -154,7 +213,7 @@ fn ignore_matcher(root: &Path) -> IncrementalIgnore {
 }
 
 fn skip_dir(root: &Path, child: &Path, name: &str, ignore: &mut IncrementalIgnore) -> bool {
-    if SKIP_DIRS.contains(&name) {
+    if SKIP_DIRS.contains(&name) || XCODE_BUNDLES.iter().any(|ext| name.ends_with(ext)) {
         return true;
     }
     let rel = child.strip_prefix(root).unwrap_or(child);
@@ -550,6 +609,44 @@ fn detect_cargo(
     })
 }
 
+/// `SwiftPM`, from a `Package.swift` or from an Xcode project that adds Swift
+/// packages. The Xcode case is recorded against the directory holding the
+/// `.xcodeproj`, with the embedded `Package.resolved` as its lockfile and the
+/// `project.pbxproj` declaring the packages as its config.
+fn detect_swiftpm(dir: &Path, names: &BTreeSet<String>) -> Option<DetectedManager> {
+    if names.contains("Package.swift") {
+        return Some(DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: existing(dir, names, "Package.resolved"),
+            config_path: existing(dir, names, "Package.swift"),
+        });
+    }
+    let lockfile_path = xcode_package_resolved(dir, names);
+    let config_path = xcode_pbxproj_with_packages(dir, names);
+    if lockfile_path.is_none() && config_path.is_none() {
+        return None;
+    }
+    Some(DetectedManager {
+        manager: Manager::SwiftPm,
+        role: Role::Primary,
+        lockfile_path,
+        config_path,
+    })
+}
+
+fn detect_cocoapods(dir: &Path, names: &BTreeSet<String>) -> Option<DetectedManager> {
+    if !names.contains("Podfile") && !names.contains("Podfile.lock") {
+        return None;
+    }
+    Some(DetectedManager {
+        manager: Manager::Cocoapods,
+        role: Role::Primary,
+        lockfile_path: existing(dir, names, "Podfile.lock"),
+        config_path: existing(dir, names, "Podfile"),
+    })
+}
+
 fn detect_managers(dir: &Path) -> Vec<DetectedManager> {
     let names = dir_names(dir);
     let pin = PackageManagerPin::from_manifest(dir);
@@ -591,6 +688,12 @@ fn detect_managers(dir: &Path) -> Vec<DetectedManager> {
         managers.push(detected);
     }
     if let Some(detected) = detect_cargo(dir, &names, js_primary) {
+        managers.push(detected);
+    }
+    if let Some(detected) = detect_swiftpm(dir, &names) {
+        managers.push(detected);
+    }
+    if let Some(detected) = detect_cocoapods(dir, &names) {
         managers.push(detected);
     }
     managers
@@ -1168,6 +1271,181 @@ mod tests {
         assert_eq!(projects[0].managers[0].manager, Manager::Composer);
         assert_eq!(projects[1].managers[0].manager, Manager::Composer);
         assert_eq!(projects[1].managers[0].role, Role::Primary);
+    }
+
+    #[test]
+    fn package_swift_is_swiftpm_with_its_resolved_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "Package.swift", "// swift-tools-version:5.9\n");
+        write(tmp.path(), "Package.resolved", "{}");
+        // SwiftPM's own build tree carries dependency manifests; never walk it.
+        write(tmp.path(), ".build/checkouts/dep/Package.swift", "");
+        write(
+            tmp.path(),
+            ".swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata",
+            "",
+        );
+
+        let projects = discover(tmp.path());
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+        let m = &projects[0].managers[0];
+        assert_eq!(m.manager, Manager::SwiftPm);
+        assert_eq!(m.role, Role::Primary);
+        assert_eq!(
+            m.lockfile_path.as_deref(),
+            Some(tmp.path().join("Package.resolved").as_path())
+        );
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("Package.swift").as_path())
+        );
+    }
+
+    const PBX_WITH_PACKAGE: &str =
+        "isa = XCRemoteSwiftPackageReference;\nrepositoryURL = \"https://github.com/a/b\";\n";
+
+    #[test]
+    fn an_xcode_project_with_an_embedded_resolved_file_is_swiftpm() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "App.xcodeproj/project.pbxproj",
+            PBX_WITH_PACKAGE,
+        );
+        write(
+            tmp.path(),
+            "App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+            "{}",
+        );
+
+        let projects = discover(tmp.path());
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+        let m = &projects[0].managers[0];
+        assert_eq!(m.manager, Manager::SwiftPm);
+        assert_eq!(
+            m.lockfile_path.as_deref(),
+            Some(
+                tmp.path()
+                    .join("App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("App.xcodeproj/project.pbxproj").as_path())
+        );
+    }
+
+    #[test]
+    fn a_workspace_resolved_file_wins_over_the_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "ios/App.xcodeproj/project.pbxproj",
+            PBX_WITH_PACKAGE,
+        );
+        write(
+            tmp.path(),
+            "ios/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+            "{}",
+        );
+        write(
+            tmp.path(),
+            "ios/App.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+            "{}",
+        );
+        write(
+            tmp.path(),
+            "ios/Podfile",
+            "source 'https://cdn.cocoapods.org/'\n",
+        );
+        write(tmp.path(), "ios/Podfile.lock", "COCOAPODS: 1.15.2\n");
+        write(tmp.path(), "ios/Pods/Manifest.lock", "");
+        write(tmp.path(), "ios/Pods/Dep/Package.swift", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().join("ios")]);
+        let found = roles(&projects);
+        assert_eq!(
+            found,
+            vec![
+                (Manager::SwiftPm, Role::Primary),
+                (Manager::Cocoapods, Role::Primary)
+            ]
+        );
+        assert_eq!(
+            projects[0].managers[0].lockfile_path.as_deref(),
+            Some(
+                tmp.path()
+                    .join("ios/App.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            projects[0].managers[1].lockfile_path.as_deref(),
+            Some(tmp.path().join("ios/Podfile.lock").as_path())
+        );
+    }
+
+    #[test]
+    fn an_xcode_project_without_packages_is_not_a_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "package.json", "{}");
+        write(tmp.path(), "package-lock.json", "{}");
+        write(
+            tmp.path(),
+            "ios/App.xcodeproj/project.pbxproj",
+            "isa = PBXProject;\n",
+        );
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+        assert_eq!(
+            roles(&discover(tmp.path())),
+            vec![(Manager::Npm, Role::Primary)]
+        );
+    }
+
+    #[test]
+    fn an_xcode_project_that_adds_packages_but_never_resolved_is_swiftpm() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "App.xcodeproj/project.pbxproj",
+            PBX_WITH_PACKAGE,
+        );
+
+        let projects = discover(tmp.path());
+        let m = &projects[0].managers[0];
+        assert_eq!(m.manager, Manager::SwiftPm);
+        assert_eq!(m.lockfile_path, None);
+    }
+
+    #[test]
+    fn a_react_native_ios_folder_is_a_cocoapods_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "package.json", "{}");
+        write(tmp.path(), "package-lock.json", "{}");
+        write(tmp.path(), "ios/Podfile", "platform :ios, '15.0'\n");
+        write(tmp.path(), "node_modules/dep/ios/Podfile", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![tmp.path().to_path_buf(), tmp.path().join("ios")]
+        );
+        let m = &projects[1].managers[0];
+        assert_eq!(m.manager, Manager::Cocoapods);
+        assert_eq!(m.lockfile_path, None);
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("ios/Podfile").as_path())
+        );
     }
 
     #[test]

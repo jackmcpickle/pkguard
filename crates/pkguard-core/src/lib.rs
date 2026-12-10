@@ -9,6 +9,7 @@ pub mod findings;
 pub mod fix;
 pub mod format;
 pub mod manager;
+pub mod manifest;
 pub mod pipeline;
 pub mod policy;
 pub mod settings;

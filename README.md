@@ -31,11 +31,11 @@ flowchart TD
   preflight -->|found| live
 ```
 
-Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, and composer roots; Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
+Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, SwiftPM, and CocoaPods roots; Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
 
 A missing binary does not skip settings. You still get the file findings plus a `pm.missing-binary` warning. Only that manager's live audit command is skipped.
 
-**Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, and **bundler**. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
+**Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, and **bundler**. **SwiftPM** gets settings checks and an advisory audit through `osv-scanner`. **CocoaPods** gets settings checks only: no advisory database covers pods. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
 
 ## Install
 
@@ -89,6 +89,8 @@ Advisory results are cached by lockfile digest in the platform cache dir (overri
 | cargo | `.cargo/config.toml` |
 | composer | `composer.json` |
 | bundler | `.bundle/config` |
+
+SwiftPM and CocoaPods have nothing to write: `Package.swift` and `Podfile` are code, so their findings are never fixable.
 
 It will not generate a lockfile, bump package versions, run a package manager, write outside the project root, or write to a dirty git tree without `--force`.
 
@@ -225,13 +227,34 @@ For bundler, from `.bundle/config`:
 | lockfile | `Gemfile.lock` must be present |
 | release-age gate | `BUNDLE_COOLDOWN` in days |
 
+For SwiftPM, from `Package.swift` and `Package.resolved`. An Xcode app with no `Package.swift` is found by its `*.xcodeproj`: the packages it adds are read from `project.pbxproj`, and its lockfile is `*.xcworkspace/xcshareddata/swiftpm/Package.resolved` or `*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`, the workspace's first. `.build`, `.swiftpm`, `DerivedData`, `Pods`, and `Carthage` are never walked.
+
+| Family | Settings |
+|---|---|
+| lockfile | `Package.resolved` must be present when any remote package is declared (`lockfile.missing`) |
+| source | no dependency may follow a `branch:` (`source.branch-ref`, moderate, high under strict) |
+| source | every resolved pin should carry a version (`source.unversioned`, info, moderate under strict): advisory databases cannot match a bare revision |
+| TLS / registry | package URLs must not be `http://` or `git://` (`registry.unpinned`, high) |
+
+For CocoaPods, from `Podfile` and `Podfile.lock`:
+
+| Family | Settings |
+|---|---|
+| lockfile | `Podfile.lock` must be present; every `pod` in the Podfile must appear under its `DEPENDENCIES` (`lockfile.out-of-sync`, moderate) |
+| source | a `:git` pod must pin `:tag` or `:commit` (`source.branch-ref`) |
+| registry | the Podfile must name its spec repos with `source` lines (`registry.unpinned`, info, high under strict); sources, `:git` and `:podspec` URLs must not be `http://` or `git://` (`registry.unpinned`, high) |
+
+Both manifests are read as text, not run, so a dependency built in Swift or Ruby logic is not seen.
+
 Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are unchanged from the previous build, so anything keying off codes keeps working.
 
 ## Advisory audits
 
-When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass.
+When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`, and `osv-scanner scan source --format json --lockfile <Package.resolved>` for SwiftPM) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
+
+**SwiftPM audits need osv-scanner 2.4 or later**, the first release to read `Package.resolved` by default. osv-scanner lists the GHSA and CVE records for one vulnerability separately and groups them; pkguard reports one finding per group, coded by its GHSA. A package with no `Package.resolved` is not scanned. CocoaPods has no advisory audit: osv-scanner can read `Podfile.lock`, but OSV has no CocoaPods ecosystem to match pods against, so it would only ever report clean.
 
 ## Development
 
