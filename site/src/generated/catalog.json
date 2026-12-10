@@ -318,6 +318,94 @@
       ],
       "writeConfigName": ".bundle/config",
       "ported": true
+    },
+    {
+      "name": "maven",
+      "kind": "config",
+      "binary": "osv-scanner",
+      "auditArgv": [
+        "osv-scanner",
+        "scan",
+        "source",
+        "--format",
+        "json",
+        "-L",
+        "pom.xml"
+      ],
+      "lockfileNames": [],
+      "configNames": [
+        "pom.xml",
+        ".mvn/maven.config",
+        ".mvn/wrapper/maven-wrapper.properties",
+        "settings.xml",
+        ".mvn/settings.xml"
+      ],
+      "writeConfigName": ".mvn/maven.config",
+      "ported": true
+    },
+    {
+      "name": "gradle",
+      "kind": "config",
+      "binary": "osv-scanner",
+      "auditArgv": [
+        "osv-scanner",
+        "scan",
+        "source",
+        "--format",
+        "json",
+        "--recursive",
+        "."
+      ],
+      "lockfileNames": [
+        "gradle.lockfile",
+        "gradle/verification-metadata.xml"
+      ],
+      "configNames": [
+        "settings.gradle.kts",
+        "settings.gradle",
+        "build.gradle.kts",
+        "build.gradle",
+        "gradle.properties",
+        "gradle/wrapper/gradle-wrapper.properties",
+        "gradle/libs.versions.toml"
+      ],
+      "writeConfigName": null,
+      "ported": true
+    },
+    {
+      "name": "swiftpm",
+      "kind": "config",
+      "binary": "osv-scanner",
+      "auditArgv": [
+        "osv-scanner",
+        "scan",
+        "source",
+        "--format",
+        "json",
+        "--lockfile"
+      ],
+      "lockfileNames": [
+        "Package.resolved"
+      ],
+      "configNames": [
+        "Package.swift"
+      ],
+      "writeConfigName": null,
+      "ported": true
+    },
+    {
+      "name": "cocoapods",
+      "kind": "config",
+      "binary": null,
+      "auditArgv": null,
+      "lockfileNames": [
+        "Podfile.lock"
+      ],
+      "configNames": [
+        "Podfile"
+      ],
+      "writeConfigName": null,
+      "ported": true
     }
   ],
   "presetDefaults": {

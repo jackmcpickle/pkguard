@@ -317,13 +317,12 @@ pub fn composer_check(
 fn yaml_string_seq(value: Option<&Yaml>) -> Vec<String> {
     value
         .and_then(Yaml::as_sequence)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(|item| item.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn yaml_bool_table(value: Option<&Yaml>) -> BTreeMap<String, ConfigValue> {

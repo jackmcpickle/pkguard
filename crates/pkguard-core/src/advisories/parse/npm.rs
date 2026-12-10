@@ -166,12 +166,12 @@ pub fn parse_npm_audit(
         if object_vias.is_empty() {
             let severity = normalize_severity(vuln.severity.as_ref());
             findings.push(finding(
-                name.clone(),
+                name,
                 None,
                 severity,
                 String::new(),
                 format!("{} {} advisory", key, severity.as_str()),
-                item_fix.clone(),
+                item_fix,
                 lockfile_path,
                 manager,
             ));

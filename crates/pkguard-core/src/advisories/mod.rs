@@ -64,7 +64,15 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
-        Manager::Poetry | Manager::Pip | Manager::Pipenv => Ok(Vec::new()),
+        // No audit of their own; osv-scanner reads their manifests and
+        // lockfiles. Its alias groups are what keep one vulnerability from
+        // becoming two findings.
+        Manager::Maven | Manager::Gradle | Manager::SwiftPm => {
+            parse::osv::parse_osv_scanner(stdout, file_path, manager)
+                .map_err(|_| AdvisoryError::Incomplete)
+        }
+        // No audit command (see `Manager::audit_argv`), so nothing to parse.
+        Manager::Poetry | Manager::Pip | Manager::Pipenv | Manager::Cocoapods => Ok(Vec::new()),
         other => {
             let parsed =
                 parse::generic::parse_stdout(stdout).map_err(|_| AdvisoryError::Incomplete)?;
@@ -75,6 +83,21 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
+    }
+}
+
+/// A lockfile path as osv-scanner's `--lockfile` reads it. A `:` in the value
+/// would be taken as a `parser:path` prefix, so a path holding one gets the
+/// documented leading `:` (empty parser: infer it from the file name).
+/// osv-scanner's exit status when the files it was given list no packages.
+const OSV_NO_PACKAGES: i32 = 128;
+
+fn lockfile_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.contains(':') {
+        format!(":{raw}")
+    } else {
+        raw.into_owned()
     }
 }
 
@@ -126,11 +149,31 @@ pub async fn run_manager_advisories(
             from_cache: false,
         });
     };
-    let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+    let mut argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+    if manager.manager.audit_appends_lockfile() {
+        // No lockfile, nothing to scan. A package with only local
+        // dependencies never gets one; one that should have one already
+        // reports `lockfile.missing` (high), so the gap is not silent.
+        let Some(lockfile) = manager.lockfile_path.as_deref().filter(|p| p.is_file()) else {
+            return Ok(AdvisoryOutcome {
+                findings: Vec::new(),
+                from_cache: false,
+            });
+        };
+        argv.push(lockfile_arg(lockfile));
+    }
     let output = runner
         .run(&argv, project_root)
         .await
         .map_err(|_| AdvisoryError::Incomplete)?;
+    if output.code == OSV_NO_PACKAGES && manager.manager.audit_is_osv_scanner() {
+        return Ok(AdvisoryOutcome {
+            findings: Vec::new(),
+            from_cache: false,
+        });
+    }
+    // 0 is clean and 1 is "found vulnerabilities" for every audit pkguard
+    // runs; anything else is a failed run, never a clean one.
     if output.code != 0 && output.code != 1 {
         return Err(AdvisoryError::Incomplete);
     }
@@ -154,7 +197,7 @@ mod tests {
     use crate::exec::{CannedRunner, CommandOutput};
     use crate::manager::Manager;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     const NPM_AUDIT_JSON: &str = r#"{
         "auditReportVersion": 2,
@@ -210,6 +253,317 @@ mod tests {
             .unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.findings, out.findings);
+    }
+
+    /// Maven has no lockfile, so there is no digest to key a cache on: the
+    /// audit runs every time and findings point at the project root.
+    #[tokio::test]
+    async fn maven_runs_osv_scanner_against_pom_xml_and_never_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Maven,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: Some(tmp.path().join("pom.xml")),
+        };
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let report = r#"{"results":[{"source":{"path":"pom.xml","type":"lockfile"},"packages":[
+            {"package":{"name":"com.fasterxml.jackson.core:jackson-databind","version":"2.9.8","ecosystem":"Maven"},
+             "vulnerabilities":[{"id":"GHSA-gwp4-hfv6-p7hw","aliases":["CVE-2019-12086"],"summary":"Deserialization","database_specific":{"severity":"HIGH"}},
+                                {"id":"CVE-2019-12086","aliases":["GHSA-gwp4-hfv6-p7hw"]}],
+             "groups":[{"ids":["CVE-2019-12086","GHSA-gwp4-hfv6-p7hw"],"aliases":["CVE-2019-12086","GHSA-gwp4-hfv6-p7hw"],"max_severity":"7.5"}]}]}]}"#;
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "-L",
+                "pom.xml",
+            ],
+            CommandOutput {
+                code: 1,
+                stdout: report.into(),
+                stderr: String::new(),
+            },
+        );
+        let opts = AdvisoryOptions::default();
+        let out = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts)
+            .await
+            .unwrap();
+        assert!(!out.from_cache);
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].code, "GHSA-gwp4-hfv6-p7hw");
+        assert_eq!(out.findings[0].path, tmp.path().to_string_lossy());
+        let again = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts)
+            .await
+            .unwrap();
+        assert!(!again.from_cache);
+    }
+
+    /// Every osv-scanner manager reads exit codes the same way: 0 and 1 are
+    /// a report, 128 ("no packages found") is a clean scan, and anything else
+    /// is an incomplete audit.
+    #[tokio::test]
+    async fn osv_scanner_exit_codes_mean_the_same_for_every_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        fs::write(tmp.path().join("gradle.lockfile"), "empty=\n").unwrap();
+        fs::write(tmp.path().join("Package.resolved"), "{}").unwrap();
+        let resolved = tmp.path().join("Package.resolved");
+        let resolved_arg = lockfile_arg(&resolved);
+        let cases: [(Manager, Option<PathBuf>, Vec<&str>); 3] = [
+            (
+                Manager::Maven,
+                None,
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "-L",
+                    "pom.xml",
+                ],
+            ),
+            (
+                Manager::Gradle,
+                Some(tmp.path().join("gradle.lockfile")),
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "--recursive",
+                    ".",
+                ],
+            ),
+            (
+                Manager::SwiftPm,
+                Some(resolved.clone()),
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "--lockfile",
+                    &resolved_arg,
+                ],
+            ),
+        ];
+        for (m, lockfile_path, argv) in cases {
+            let manager = DetectedManager {
+                manager: m,
+                role: Role::Primary,
+                lockfile_path,
+                config_path: None,
+            };
+            for (code, outcome) in [(128, Some(0)), (2, None), (127, None)] {
+                let runner = CannedRunner::new().with(
+                    &argv,
+                    CommandOutput {
+                        code,
+                        stdout: String::new(),
+                        stderr: "No package sources found".into(),
+                    },
+                );
+                let out = run_manager_advisories(
+                    tmp.path(),
+                    &manager,
+                    &runner,
+                    &AdvisoryCache::new(tmp.path().join("cache")),
+                    &AdvisoryOptions {
+                        no_cache: true,
+                        ..AdvisoryOptions::default()
+                    },
+                )
+                .await;
+                match outcome {
+                    Some(n) => assert_eq!(out.unwrap().findings.len(), n, "{} {code}", m.name()),
+                    None => assert!(
+                        matches!(out, Err(AdvisoryError::Incomplete)),
+                        "{} {code}",
+                        m.name()
+                    ),
+                }
+            }
+        }
+    }
+
+    /// 128 is osv-scanner's; from any other audit it is a failed run.
+    #[tokio::test]
+    async fn exit_128_from_a_native_audit_is_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("Cargo.lock"), "version = 3\n").unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Cargo,
+            role: Role::Primary,
+            lockfile_path: Some(tmp.path().join("Cargo.lock")),
+            config_path: None,
+        };
+        let runner = CannedRunner::new().with(
+            &["cargo", "audit", "--json"],
+            CommandOutput {
+                code: 128,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &runner,
+            &AdvisoryCache::new(tmp.path().join("cache")),
+            &AdvisoryOptions::default(),
+        )
+        .await;
+        assert!(matches!(out, Err(AdvisoryError::Incomplete)));
+    }
+
+    #[tokio::test]
+    async fn gradle_audits_through_osv_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("gradle.lockfile"),
+            "g:a:1.0.0=runtimeClasspath\n",
+        )
+        .unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Gradle,
+            role: Role::Primary,
+            lockfile_path: Some(tmp.path().join("gradle.lockfile")),
+            config_path: None,
+        };
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                ".",
+            ],
+            CommandOutput {
+                // osv-scanner exits 1 when it found vulnerabilities
+                code: 1,
+                stdout: r#"{"results":[{"source":{"path":"/x/gradle.lockfile"},"packages":[{
+                    "package":{"name":"g:a","version":"1.0.0"},
+                    "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad"}]}]}]}"#
+                    .into(),
+                stderr: "Scanning dir .".into(),
+            },
+        );
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &runner,
+            &cache,
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].manager, Some(Manager::Gradle));
+        assert_eq!(
+            out.findings[0].path,
+            tmp.path().join("gradle.lockfile").to_string_lossy()
+        );
+    }
+
+    const OSV_JSON: &str = r#"{"results":[{"source":{"path":"/x/Package.resolved","type":"lockfile"},
+        "packages":[{"package":{"name":"github.com/apple/swift-nio","version":"2.40.0","ecosystem":"SwiftURL"},
+        "vulnerabilities":[{"id":"GHSA-7fj7-39wj-c64f","aliases":["CVE-2022-3215"],"summary":"SwiftNIO vulnerable to Improper Neutralization of CRLF Sequences in HTTP Headers",
+          "affected":[{"package":{"ecosystem":"SwiftURL","name":"github.com/apple/swift-nio"},
+            "ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"2.29.1"},{"introduced":"2.30.0"},{"fixed":"2.39.1"},{"introduced":"2.40.0"},{"fixed":"2.42.0"}]}]}],
+          "database_specific":{"severity":"MODERATE"}},
+          {"id":"CVE-2022-3215","aliases":["GHSA-7fj7-39wj-c64f"]}],
+        "groups":[{"ids":["CVE-2022-3215","GHSA-7fj7-39wj-c64f"],"max_severity":"5.3"}]}]}]}"#;
+
+    #[tokio::test]
+    async fn swiftpm_audits_its_lockfile_with_osv_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile = tmp.path().join("App.xcodeproj/Package.resolved");
+        fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+        fs::write(&lockfile, "{}").unwrap();
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: Some(lockfile.clone()),
+            config_path: None,
+        };
+        let lockfile_arg = lockfile.to_string_lossy().into_owned();
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--lockfile",
+                &lockfile_arg,
+            ],
+            CommandOutput {
+                code: 1,
+                stdout: OSV_JSON.into(),
+                stderr: "Scanned Package.resolved file and found 3 packages".into(),
+            },
+        );
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &runner,
+            &cache,
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
+        let f = &out.findings[0];
+        assert_eq!(f.code, "GHSA-7fj7-39wj-c64f");
+        assert_eq!(f.severity, crate::findings::Severity::Moderate);
+        assert_eq!(f.fix_version.as_deref(), Some("2.42.0"));
+        assert_eq!(f.path, lockfile_arg);
+    }
+
+    #[tokio::test]
+    async fn swiftpm_without_a_lockfile_runs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: None,
+        };
+        let out = run_manager_advisories(
+            tmp.path(),
+            &manager,
+            &CannedRunner::new(),
+            &AdvisoryCache::new(tmp.path().join("cache")),
+            &AdvisoryOptions::default(),
+        )
+        .await
+        .unwrap();
+        // A spawn would have failed: CannedRunner knows no argv.
+        assert_eq!(out.findings, Vec::new());
+    }
+
+    #[test]
+    fn a_lockfile_path_with_a_colon_is_not_read_as_a_parser_prefix() {
+        assert_eq!(
+            lockfile_arg(Path::new("/a/Package.resolved")),
+            "/a/Package.resolved"
+        );
+        assert_eq!(
+            lockfile_arg(Path::new("/my:projects/Package.resolved")),
+            ":/my:projects/Package.resolved"
+        );
     }
 
     #[tokio::test]
@@ -366,6 +720,42 @@ mod dispatch_tests {
             let findings = parse_output(manager, NPM_SHAPED, "/p/package-lock.json").unwrap();
             assert!(findings.iter().any(|f| f.code == "GHSA-aaaa-bbbb-cccc"));
         }
+    }
+
+    #[test]
+    fn gradle_reports_go_to_the_osv_parser() {
+        let stdout = r#"{"results":[{"source":{"path":"/p/gradle.lockfile","type":"lockfile"},
+            "packages":[{"package":{"name":"g:a","version":"1.0.0","ecosystem":"Maven"},
+            "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad"}],
+            "groups":[{"ids":["GHSA-aaaa-bbbb-cccc"],"max_severity":"7.5"}]}]}]}"#;
+        let findings = parse_output(Manager::Gradle, stdout, "/p/gradle.lockfile").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "GHSA-aaaa-bbbb-cccc");
+        assert_eq!(findings[0].severity, crate::findings::Severity::High);
+    }
+
+    #[test]
+    fn maven_reaches_the_osv_parser() {
+        let stdout = r#"{"results":[{"source":{"path":"/p/pom.xml","type":"lockfile"},
+          "packages":[{"package":{"name":"g:a","version":"1.0","ecosystem":"Maven"},
+          "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad","database_specific":{"severity":"HIGH"}}],
+          "groups":[{"ids":["GHSA-aaaa-bbbb-cccc"],"aliases":["GHSA-aaaa-bbbb-cccc"],"max_severity":""}]}]}]}"#;
+        let findings = parse_output(Manager::Maven, stdout, "/p").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "GHSA-aaaa-bbbb-cccc");
+        assert_eq!(findings[0].severity, crate::findings::Severity::High);
+        assert!(matches!(
+            parse_output(Manager::Maven, "not json", "/p"),
+            Err(AdvisoryError::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn a_gradle_payload_without_results_is_incomplete() {
+        assert!(matches!(
+            parse_output(Manager::Gradle, "{}", "/p/gradle.lockfile"),
+            Err(AdvisoryError::Incomplete)
+        ));
     }
 
     #[test]

@@ -51,6 +51,10 @@ pub fn audit_manager_settings(
             Manager::Cargo => checks::cargo_settings(project_root, manager, settings),
             Manager::Composer => checks::composer_settings(project_root, manager, settings),
             Manager::Bundler => checks::bundler_settings(project_root, manager, settings),
+            Manager::Maven => checks::maven_settings(project_root, manager, settings),
+            Manager::Gradle => checks::gradle_settings(project_root, manager, settings),
+            Manager::SwiftPm => checks::swiftpm_settings(project_root, manager, settings),
+            Manager::Cocoapods => checks::cocoapods_settings(project_root, manager, settings),
             Manager::Poetry | Manager::Pip | Manager::Pipenv => {
                 vec![checks::python_not_uv(project_root, manager.manager)]
             }
@@ -789,6 +793,353 @@ registry: https://registry.npmjs.org/
         }
     }
 
+    const MAVEN_POM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example</groupId>
+  <artifactId>app</artifactId>
+  <version>1.0.0-SNAPSHOT</version>
+  <dependencies>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.13</version></dependency>
+  </dependencies>
+</project>
+"#;
+
+    fn maven_fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("pom.xml"), MAVEN_POM).unwrap();
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn maven_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Maven,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: Some(root.join("pom.xml")),
+        }
+    }
+
+    fn make_maven_compliant(fx: &Fixture) {
+        fs::create_dir_all(fx.root.join(".mvn/wrapper")).unwrap();
+        fs::write(
+            fx.root.join(".mvn/maven.config"),
+            "--strict-checksums\n--settings\n${maven.multiModuleProjectDirectory}/.mvn/settings.xml\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "wrapperVersion=3.3.2\ndistributionType=only-script\ndistributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\ndistributionSha256Sum=7a9cdf674fc1703d6382f5f330b3d110ea1b512b51f1652846d9e4e8a588d766\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join(".mvn/settings.xml"),
+            "<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf><url>https://nexus.example.com/repository/maven-public/</url></mirror></mirrors></settings>",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bare_maven_repo_under_standard_preset_flags_the_baseline_set() {
+        let fx = maven_fixture();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "integrity.checksum-relaxed",
+                "pm.unpinned",
+                "registry.unpinned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        // Maven's own default is `warn`: below the standard gate, but reported.
+        assert_eq!(
+            by_code("integrity.checksum-relaxed").severity,
+            Severity::Moderate
+        );
+        assert!(by_code("integrity.checksum-relaxed").fixable);
+        assert_eq!(by_code("pm.unpinned").severity, Severity::Info);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
+        // No lockfile format exists, so the lockfile family stays silent.
+        assert!(!codes(&findings).contains(&"lockfile.missing"));
+    }
+
+    #[test]
+    fn compliant_maven_repo_is_clean() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        assert_eq!(
+            audit_named(&fx, &maven_manager(&fx.root), "maven"),
+            Vec::<Finding>::new()
+        );
+        // A policy registry the mirror does not match is a mismatch.
+        let mismatch = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"standard\"\n[policy]\nregistry = \"https://artifactory.example.com/maven\"",
+        );
+        assert_eq!(codes(&mismatch), vec!["registry.mismatch"]);
+        assert_eq!(
+            mismatch[0].path,
+            fx.root.join(".mvn/settings.xml").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn maven_relaxed_checksums_and_insecure_repositories_are_high() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join("pom.xml"),
+            MAVEN_POM.replace(
+                "<dependencies>",
+                "<repositories><repository><id>legacy</id><url>http://user:pw@repo.example.com/maven</url>\
+                 <releases><checksumPolicy>ignore</checksumPolicy></releases></repository></repositories>\
+                 <dependencies>",
+            ),
+        )
+        .unwrap();
+        fs::write(fx.root.join(".mvn/maven.config"), "-T4\n").unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        let checksum = findings
+            .iter()
+            .find(|f| f.code == "integrity.checksum-relaxed")
+            .unwrap();
+        assert_eq!(checksum.severity, Severity::High);
+        assert!(checksum.message.contains("legacy"));
+        let http = findings
+            .iter()
+            .find(|f| f.code == "registry.unpinned" && f.message.contains("https"))
+            .unwrap();
+        assert_eq!(http.path, fx.root.join("pom.xml").to_string_lossy());
+        assert!(!http.message.contains("pw"), "{}", http.message);
+        assert!(http.message.contains("http://repo.example.com/maven"));
+
+        // --lax-checksums is relaxed whatever the repositories say; the fix
+        // drops it and adds the strict flag.
+        fs::write(fx.root.join(".mvn/maven.config"), "--lax-checksums\n-T4\n").unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        let fix = findings
+            .iter()
+            .find(|f| f.code == "integrity.checksum-relaxed")
+            .and_then(|f| f.fix.clone())
+            .unwrap();
+        assert_eq!(fix.file, fx.root.join(".mvn/maven.config"));
+        assert_eq!(fix.format, ConfigFormat::MavenConfig);
+        assert_eq!(
+            fix.edits,
+            vec![
+                ConfigEdit::unset("--lax-checksums"),
+                ConfigEdit::set("--strict-checksums", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn maven_wrapper_without_a_checksum_is_unverified() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\nwrapperUrl=https://repo.maven.apache.org/maven2/org/apache/maven/wrapper/maven-wrapper/3.3.2/maven-wrapper-3.3.2.jar\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(codes(&findings), vec!["pm.wrapper-unverified"]);
+        // The same severity as Gradle's unverified wrapper: a pin, so advice
+        // under standard and a gate under strict.
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(!findings[0].fixable);
+        assert_eq!(
+            findings[0].message,
+            "maven-wrapper.properties must set distributionSha256Sum and wrapperSha256Sum"
+        );
+    }
+
+    #[test]
+    fn maven_wrapper_over_plain_http_is_insecure_not_a_registry_finding() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "distributionUrl=http://user:pw@repo.example.com/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\ndistributionSha256Sum=7a9cdf674fc1703d6382f5f330b3d110ea1b512b51f1652846d9e4e8a588d766\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(codes(&findings), vec!["pm.wrapper-insecure"]);
+        assert_eq!(findings[0].severity, Severity::High);
+        assert!(
+            !findings[0].message.contains("pw"),
+            "{}",
+            findings[0].message
+        );
+        assert_eq!(
+            findings[0].path,
+            fx.root
+                .join(".mvn/wrapper/maven-wrapper.properties")
+                .to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn strict_preset_raises_maven_pins_and_checksums_to_high() {
+        let fx = maven_fixture();
+        let findings = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"strict\"",
+        );
+        for finding in &findings {
+            assert_eq!(finding.severity, Severity::High, "{}", finding.code);
+        }
+        let relaxed = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"relaxed\"",
+        );
+        assert!(!codes(&relaxed).contains(&"pm.unpinned"));
+    }
+
+    fn gradle_fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'x'\n").unwrap();
+        fs::write(
+            root.join("build.gradle"),
+            "repositories { mavenCentral() }\n",
+        )
+        .unwrap();
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn gradle_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Gradle,
+            role: Role::Primary,
+            lockfile_path: ["gradle.lockfile", "gradle/verification-metadata.xml"]
+                .iter()
+                .map(|name| root.join(name))
+                .find(|path| path.is_file()),
+            config_path: Some(root.join("settings.gradle")),
+        }
+    }
+
+    #[test]
+    fn bare_gradle_repo_under_standard_preset_flags_the_baseline_set() {
+        let fx = gradle_fixture();
+        let findings = audit_named(&fx, &gradle_manager(&fx.root), "gradle");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "integrity.verification-missing",
+                "lockfile.missing",
+                "pm.unpinned",
+                "registry.unpinned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("lockfile.missing").severity, Severity::High);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
+        assert!(by_code("registry.unpinned")
+            .path
+            .ends_with("settings.gradle"));
+        assert!(findings.iter().all(|f| !f.fixable && f.fix.is_none()));
+    }
+
+    #[test]
+    fn compliant_gradle_repo_is_clean() {
+        let fx = gradle_fixture();
+        fs::write(
+            fx.root.join("settings.gradle"),
+            "dependencyResolutionManagement {\n  repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS\n  repositories { mavenCentral() }\n}\n",
+        )
+        .unwrap();
+        fs::write(fx.root.join("gradle.lockfile"), "empty=\n").unwrap();
+        fs::create_dir_all(fx.root.join("gradle/wrapper")).unwrap();
+        fs::write(
+            fx.root.join("gradle/verification-metadata.xml"),
+            "<verification-metadata><configuration><verify-metadata>true</verify-metadata><verify-signatures>true</verify-signatures></configuration></verification-metadata>",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionSha256Sum=abc\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14-bin.zip\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join("gradle/libs.versions.toml"),
+            "[libraries]\nguava = \"com.google.guava:guava:33.0.0-jre\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            audit_named(&fx, &gradle_manager(&fx.root), "gradle"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn gradle_findings_point_at_the_file_that_causes_them() {
+        let fx = gradle_fixture();
+        fs::write(fx.root.join("gradle.lockfile"), "empty=\n").unwrap();
+        fs::write(
+            fx.root.join("dependencies.gradle"),
+            "ext.libs = [lib: 'com.acme:lib:1.+']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fx.root.join("app")).unwrap();
+        fs::write(
+            fx.root.join("app/build.gradle.kts"),
+            "repositories { mavenLocal() }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fx.root.join("gradle")).unwrap();
+        fs::write(
+            fx.root.join("gradle/libs.versions.toml"),
+            "[versions]\nspring = \"latest.release\"\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &gradle_manager(&fx.root), "gradle");
+        let paths = |code: &str| {
+            let mut paths: Vec<String> = findings
+                .iter()
+                .filter(|f| f.code == code)
+                .map(|f| f.path.clone())
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(
+            paths("version.range"),
+            vec![
+                fx.root
+                    .join("dependencies.gradle")
+                    .to_string_lossy()
+                    .into_owned(),
+                fx.root
+                    .join("gradle/libs.versions.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+        assert_eq!(
+            paths("source.non-registry"),
+            vec![fx
+                .root
+                .join("app/build.gradle.kts")
+                .to_string_lossy()
+                .into_owned()]
+        );
+        // locked, so dynamic versions are advice
+        assert!(findings
+            .iter()
+            .filter(|f| f.code == "version.range")
+            .all(|f| f.severity == Severity::Info));
+    }
+
     fn poetry_fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -821,6 +1172,279 @@ registry: https://registry.npmjs.org/
             audit_named(&fx, &bundler_manager(&fx.root), "bundler"),
             Vec::<Finding>::new()
         );
+    }
+
+    const SWIFT_MANIFEST: &str = r#"// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.40.0"),
+    ]
+)
+"#;
+
+    const SWIFT_RESOLVED_V3: &str = r#"{
+  "originHash" : "1b2c",
+  "pins" : [
+    {
+      "identity" : "swift-nio",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-nio.git",
+      "state" : { "revision" : "fc63f0cf4e55a4597407a9fc95b16a2bc44b4982", "version" : "2.65.0" }
+    }
+  ],
+  "version" : 3
+}"#;
+
+    fn swiftpm_fixture(manifest: &str, resolved: Option<&str>) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("Package.swift"), manifest).unwrap();
+        if let Some(resolved) = resolved {
+            fs::write(root.join("Package.resolved"), resolved).unwrap();
+        }
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn swiftpm_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: root
+                .join("Package.resolved")
+                .exists()
+                .then(|| root.join("Package.resolved")),
+            config_path: Some(root.join("Package.swift")),
+        }
+    }
+
+    #[test]
+    fn compliant_swiftpm_package_is_clean() {
+        let fx = swiftpm_fixture(SWIFT_MANIFEST, Some(SWIFT_RESOLVED_V3));
+        assert_eq!(
+            audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm"),
+            Vec::<Finding>::new()
+        );
+        assert_eq!(
+            audit_preset(
+                &fx,
+                &swiftpm_manager(&fx.root),
+                "swiftpm",
+                "preset = \"strict\""
+            ),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn swiftpm_without_a_resolved_file_is_lockfile_missing() {
+        let fx = swiftpm_fixture(SWIFT_MANIFEST, None);
+        let findings = audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm");
+        assert_eq!(codes(&findings), vec!["lockfile.missing"]);
+        assert_eq!(findings[0].message, "Package.resolved is required");
+        assert_eq!(
+            findings[0].path,
+            fx.root.join("Package.resolved").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_package_with_only_local_dependencies_needs_no_resolved_file() {
+        let fx = swiftpm_fixture(
+            "let package = Package(name: \"Feature\", dependencies: [.package(path: \"../Core\")])\n",
+            None,
+        );
+        assert_eq!(
+            audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn swiftpm_branch_revision_and_plaintext_sources_are_flagged() {
+        let fx = swiftpm_fixture(
+            r#"let package = Package(name: "Demo", dependencies: [
+    .package(url: "https://github.com/a/tracking.git", branch: "main"),
+    .package(url: "http://git.example.com/b/plain.git", from: "1.0.0"),
+])
+"#,
+            Some(
+                r#"{"pins":[
+                {"identity":"tracking","kind":"remoteSourceControl","location":"https://github.com/a/tracking.git",
+                 "state":{"branch":"main","revision":"abc"}},
+                {"identity":"plain","kind":"remoteSourceControl","location":"http://git.example.com/b/plain.git",
+                 "state":{"revision":"def","version":"1.2.0"}},
+                {"identity":"transitive","kind":"remoteSourceControl","location":"git://example.com/t.git",
+                 "state":{"revision":"0123"}}
+                ],"version":2}"#,
+            ),
+        );
+        let findings = audit_named(&fx, &swiftpm_manager(&fx.root), "swiftpm");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "registry.unpinned",
+                "registry.unpinned",
+                "source.branch-ref",
+                "source.unversioned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("source.branch-ref").severity, Severity::Moderate);
+        assert!(by_code("source.branch-ref").message.contains("tracking"));
+        assert_eq!(
+            by_code("source.branch-ref").path,
+            fx.root.join("Package.swift").to_string_lossy()
+        );
+        let unversioned = by_code("source.unversioned");
+        assert_eq!(unversioned.severity, Severity::Info);
+        assert!(unversioned.message.ends_with("tracking, transitive"));
+        // The declared plaintext URL is reported against the manifest, the
+        // transitive one against the lockfile — each once.
+        let plaintext: Vec<(&str, &str)> = findings
+            .iter()
+            .filter(|f| f.code == "registry.unpinned")
+            .map(|f| (f.path.as_str(), f.message.as_str()))
+            .collect();
+        assert_eq!(plaintext.len(), 2);
+        assert!(plaintext[0].0.ends_with("Package.swift"));
+        assert!(plaintext[0]
+            .1
+            .contains("http://git.example.com/b/plain.git"));
+        assert!(plaintext[1].0.ends_with("Package.resolved"));
+        assert!(plaintext[1].1.contains("git://example.com/t.git"));
+        assert!(findings
+            .iter()
+            .all(|f| f.severity != Severity::High || f.code == "registry.unpinned"));
+
+        let strict = audit_preset(
+            &fx,
+            &swiftpm_manager(&fx.root),
+            "swiftpm",
+            "preset = \"strict\"",
+        );
+        let by_code = |c: &str| strict.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("source.branch-ref").severity, Severity::High);
+        assert_eq!(by_code("source.unversioned").severity, Severity::Moderate);
+    }
+
+    #[test]
+    fn an_xcode_project_is_audited_from_its_pbxproj() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let proj = root.join("App.xcodeproj");
+        fs::create_dir_all(proj.join("project.xcworkspace/xcshareddata/swiftpm")).unwrap();
+        fs::write(
+            proj.join("project.pbxproj"),
+            "\t\tA /* XCRemoteSwiftPackageReference \"lottie-spm\" */ = {\n\t\t\tisa = XCRemoteSwiftPackageReference;\n\t\t\trepositoryURL = \"https://github.com/airbnb/lottie-spm\";\n\t\t\trequirement = {\n\t\t\t\tbranch = main;\n\t\t\t\tkind = branch;\n\t\t\t};\n\t\t};\n",
+        )
+        .unwrap();
+        let resolved = proj.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved");
+        fs::write(
+            &resolved,
+            r#"{"pins":[{"identity":"lottie-spm","kind":"remoteSourceControl",
+                "location":"https://github.com/airbnb/lottie-spm","state":{"branch":"main","revision":"abc"}}],"version":2}"#,
+        )
+        .unwrap();
+        let fx = Fixture { _tmp: tmp, root };
+        let manager = DetectedManager {
+            manager: Manager::SwiftPm,
+            role: Role::Primary,
+            lockfile_path: Some(resolved.clone()),
+            config_path: Some(proj.join("project.pbxproj")),
+        };
+        let findings = audit_named(&fx, &manager, "swiftpm");
+        assert_eq!(
+            codes(&findings),
+            vec!["source.branch-ref", "source.unversioned"]
+        );
+        assert_eq!(
+            findings[1].path,
+            resolved.to_string_lossy(),
+            "unversioned pins point at the embedded lockfile"
+        );
+        // Without the lockfile, the declared package still demands one.
+        fs::remove_file(&resolved).unwrap();
+        let manager = DetectedManager {
+            lockfile_path: None,
+            ..manager
+        };
+        assert!(codes(&audit_named(&fx, &manager, "swiftpm")).contains(&"lockfile.missing"));
+    }
+
+    const PODFILE_OK: &str = "source 'https://cdn.cocoapods.org/'\nplatform :ios, '15.0'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.8'\n  pod 'Kit', :git => 'https://github.com/o/kit.git', :tag => '1.0.0'\nend\n";
+    const PODFILE_LOCK_OK: &str = "PODS:\n  - Alamofire (5.8.1)\n  - Kit (1.0.0)\n\nDEPENDENCIES:\n  - Alamofire (~> 5.8)\n  - \"Kit (from `https://github.com/o/kit.git`, tag `1.0.0`)\"\n\nSPEC REPOS:\n  trunk:\n    - Alamofire\n\nPODFILE CHECKSUM: abc\n\nCOCOAPODS: 1.15.2\n";
+
+    fn cocoapods_fixture(podfile: &str, lock: Option<&str>) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("Podfile"), podfile).unwrap();
+        if let Some(lock) = lock {
+            fs::write(root.join("Podfile.lock"), lock).unwrap();
+        }
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn cocoapods_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Cocoapods,
+            role: Role::Primary,
+            lockfile_path: root
+                .join("Podfile.lock")
+                .exists()
+                .then(|| root.join("Podfile.lock")),
+            config_path: Some(root.join("Podfile")),
+        }
+    }
+
+    #[test]
+    fn compliant_cocoapods_app_is_clean() {
+        let fx = cocoapods_fixture(PODFILE_OK, Some(PODFILE_LOCK_OK));
+        assert_eq!(
+            audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn cocoapods_weak_settings_are_findings() {
+        let fx = cocoapods_fixture(
+            "source 'http://specs.example.com/Specs.git'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.8'\n  pod 'Kit', :git => 'https://github.com/o/kit.git', :tag => '1.0.0'\n  pod 'Edge', :git => 'https://github.com/o/edge.git', :branch => 'main'\nend\n",
+            Some(PODFILE_LOCK_OK),
+        );
+        let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "lockfile.out-of-sync",
+                "registry.unpinned",
+                "source.branch-ref",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert!(by_code("lockfile.out-of-sync").message.ends_with(": Edge"));
+        assert_eq!(by_code("lockfile.out-of-sync").severity, Severity::Moderate);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::High);
+        assert!(by_code("source.branch-ref").message.ends_with(": Edge"));
+        assert!(findings.iter().all(|f| !f.fixable && f.fix.is_none()));
+    }
+
+    #[test]
+    fn a_podfile_without_a_source_or_lock() {
+        let fx = cocoapods_fixture("target 'App' do\n  pod 'Alamofire'\nend\n", None);
+        let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
+        assert_eq!(
+            codes(&findings),
+            vec!["lockfile.missing", "registry.unpinned"]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(
+            by_code("lockfile.missing").message,
+            "Podfile.lock is required"
+        );
+        // Relying on the default trunk is a pin finding, like any registry.
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
     }
 
     fn audit_preset(
@@ -1137,6 +1761,22 @@ registry: https://registry.npmjs.org/
         }
     }
 
+    /// The Maven baseline, then a release POM with a version range so the
+    /// `version.*` findings are swept too.
+    fn maven_findings_for_sweep() -> Vec<Finding> {
+        let maven = maven_fixture();
+        let mut all = audit_named(&maven, &maven_manager(&maven.root), "maven");
+        fs::write(
+            maven.root.join("pom.xml"),
+            MAVEN_POM
+                .replace("1.0.0-SNAPSHOT", "1.0.0")
+                .replace("2.0.13", "[2.0,)"),
+        )
+        .unwrap();
+        all.extend(audit_named(&maven, &maven_manager(&maven.root), "maven"));
+        all
+    }
+
     fn collect_settings_findings() -> Vec<Finding> {
         let mut all = Vec::new();
 
@@ -1234,11 +1874,40 @@ registry: https://registry.npmjs.org/
             "bundler",
         ));
 
+        all.extend(maven_findings_for_sweep());
+
         let poetry = poetry_fixture();
         all.extend(audit_named(
             &poetry,
             &poetry_manager(&poetry.root),
             "poetry",
+        ));
+
+        all.extend(collect_swift_settings_findings());
+        all
+    }
+
+    /// The Swift managers' part of the sweep below.
+    fn collect_swift_settings_findings() -> Vec<Finding> {
+        let mut all = Vec::new();
+        let swiftpm = swiftpm_fixture(
+            "let package = Package(dependencies: [.package(url: \"http://x/y.git\", branch: \"main\")])\n",
+            None,
+        );
+        all.extend(audit_named(
+            &swiftpm,
+            &swiftpm_manager(&swiftpm.root),
+            "swiftpm",
+        ));
+
+        let cocoapods = cocoapods_fixture(
+            "pod 'A', :git => 'git://x/a.git'\n",
+            Some("DEPENDENCIES:\n  - B\n"),
+        );
+        all.extend(audit_named(
+            &cocoapods,
+            &cocoapods_manager(&cocoapods.root),
+            "cocoapods",
         ));
 
         all
@@ -1314,6 +1983,9 @@ registry: https://registry.npmjs.org/
 
         let bundler = bundler_fixture();
         assert_manager_fixes("bundler", &bundler, &bundler_manager(&bundler.root));
+
+        let maven = maven_fixture();
+        assert_manager_fixes("maven", &maven, &maven_manager(&maven.root));
     }
 
     #[test]
@@ -1425,6 +2097,9 @@ registry: https://registry.npmjs.org/
             "cache.path-committed",
             "advisory.unknown",
             "agentic.cache-disabled",
+            "source.branch-ref",
+            "source.unversioned",
+            "lockfile.out-of-sync",
         ];
         let findings = collect_settings_findings();
         let seen: Vec<&str> = findings
@@ -1455,6 +2130,14 @@ registry: https://registry.npmjs.org/
         assert!(
             seen.contains(&"min-age.exclude-all"),
             "sweep must emit min-age.exclude-all"
+        );
+        assert!(
+            seen.contains(&"source.branch-ref"),
+            "sweep must emit source.branch-ref"
+        );
+        assert!(
+            seen.contains(&"lockfile.out-of-sync"),
+            "sweep must emit lockfile.out-of-sync"
         );
         for finding in findings
             .iter()

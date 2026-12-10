@@ -21,6 +21,10 @@ pub enum Manager {
     Pip,
     Pipenv,
     Bundler,
+    Maven,
+    Gradle,
+    SwiftPm,
+    Cocoapods,
 }
 
 /// Parsed `package.json#packageManager` pin, e.g. `pnpm@9.0.0`. This is the
@@ -108,7 +112,7 @@ impl PackageManagerPin {
 }
 
 impl Manager {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Npm,
         Self::Pnpm,
         Self::Yarn,
@@ -120,6 +124,10 @@ impl Manager {
         Self::Pip,
         Self::Pipenv,
         Self::Bundler,
+        Self::Maven,
+        Self::Gradle,
+        Self::SwiftPm,
+        Self::Cocoapods,
     ];
 
     #[must_use]
@@ -136,6 +144,10 @@ impl Manager {
             Self::Pip => "pip",
             Self::Pipenv => "pipenv",
             Self::Bundler => "bundler",
+            Self::Maven => "maven",
+            Self::Gradle => "gradle",
+            Self::SwiftPm => "swiftpm",
+            Self::Cocoapods => "cocoapods",
         }
     }
 
@@ -150,7 +162,9 @@ impl Manager {
         matches!(self, Self::Poetry | Self::Pip | Self::Pipenv)
     }
 
-    /// Binary checked at preflight; for bundler this is the audit tool itself.
+    /// Binary checked at preflight; for bundler and the osv-scanner managers
+    /// (maven, gradle, swiftpm) this is the audit tool itself. `None` means
+    /// there is no live audit to run.
     #[must_use]
     pub const fn binary(self) -> Option<&'static str> {
         match self {
@@ -162,7 +176,13 @@ impl Manager {
             Self::Cargo => Some("cargo"),
             Self::Composer => Some("composer"),
             Self::Bundler => Some("bundle-audit"),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // No audit of their own; osv-scanner reads their manifests and
+            // lockfiles.
+            Self::Maven | Self::Gradle | Self::SwiftPm => Some("osv-scanner"),
+            // osv-scanner reads Podfile.lock, but OSV has no CocoaPods
+            // ecosystem to match it against, so every pod would come back
+            // clean. No audit beats a false clean bill of health.
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
         }
     }
 
@@ -177,8 +197,53 @@ impl Manager {
             Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
             Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // Maven has no audit command. osv-scanner v2 reads `pom.xml`
+            // directly and resolves the transitive graph itself; `-L` scans
+            // exactly that manifest, where `-r .` would also pick up every
+            // other ecosystem's lockfile and nested project under the root.
+            Self::Maven => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "-L",
+                "pom.xml",
+            ]),
+            // Recursive because a multi-project build keeps one gradle.lockfile
+            // per subproject and verification metadata under `gradle/`. The
+            // parser keeps only Gradle sources, so other ecosystems' lockfiles
+            // in the tree are not reported twice.
+            Self::Gradle => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                ".",
+            ]),
+            // The lockfile path is appended at run time; see
+            // `audit_appends_lockfile`.
+            Self::SwiftPm => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--lockfile",
+            ]),
+            Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
         }
+    }
+
+    /// True when `audit_argv` ends in a flag that takes the detected lockfile
+    /// path. osv-scanner audits a file, not a directory, and an Xcode
+    /// project's `Package.resolved` sits several levels below the project
+    /// root, so no static argv can name it.
+    #[must_use]
+    pub const fn audit_appends_lockfile(self) -> bool {
+        matches!(self, Self::SwiftPm)
     }
 
     #[must_use]
@@ -192,7 +257,15 @@ impl Manager {
             Self::Cargo => &["Cargo.lock"],
             Self::Composer => &["composer.lock"],
             Self::Bundler => &["Gemfile.lock"],
-            Self::Poetry | Self::Pip | Self::Pipenv => &[],
+            // Maven resolves from pom.xml on every build; it has no lockfile
+            // format, so the lockfile family does not apply to it.
+            Self::Maven | Self::Poetry | Self::Pip | Self::Pipenv => &[],
+            // Verification metadata lists every resolved component with its
+            // checksum and fails the build on anything else, so it pins the
+            // resolved set as firmly as a lockfile does.
+            Self::Gradle => &["gradle.lockfile", "gradle/verification-metadata.xml"],
+            Self::SwiftPm => &["Package.resolved"],
+            Self::Cocoapods => &["Podfile.lock"],
         }
     }
 
@@ -207,8 +280,53 @@ impl Manager {
             Self::Cargo => &[".cargo/config.toml", ".cargo/config"],
             Self::Composer => &["composer.json"],
             Self::Bundler => &[".bundle/config"],
+            Self::Maven => &[
+                "pom.xml",
+                ".mvn/maven.config",
+                ".mvn/wrapper/maven-wrapper.properties",
+                "settings.xml",
+                ".mvn/settings.xml",
+            ],
+            Self::Gradle => &[
+                "settings.gradle.kts",
+                "settings.gradle",
+                "build.gradle.kts",
+                "build.gradle",
+                "gradle.properties",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "gradle/libs.versions.toml",
+            ],
+            // An Xcode project with no Package.swift declares its packages in
+            // `*.xcodeproj/project.pbxproj`; discovery records that path.
+            Self::SwiftPm => &["Package.swift"],
+            Self::Cocoapods => &["Podfile"],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
+    }
+
+    /// True when the live audit has nothing to read without a lockfile, so a
+    /// project lacking one is left unaudited rather than reported incomplete.
+    /// `lockfile.missing` already says what is wrong. osv-scanner exits 128
+    /// ("no packages found") on a Gradle build with neither a lockfile nor
+    /// verification metadata, which would otherwise turn every unlocked
+    /// Gradle project into an exit-2 run; a Swift package with only local
+    /// dependencies never gets a `Package.resolved` at all.
+    ///
+    /// Every manager that `audit_appends_lockfile` is one of these: there is
+    /// no path to append without a lockfile. Maven is not: osv-scanner reads
+    /// its `pom.xml` directly.
+    #[must_use]
+    pub const fn audit_requires_lockfile(self) -> bool {
+        matches!(self, Self::Gradle | Self::SwiftPm)
+    }
+
+    /// True when the audit is osv-scanner, whose exit status 128 means "no
+    /// packages found". The audit only runs once its input exists (see
+    /// `audit_requires_lockfile`), so 128 then means a lockfile or manifest
+    /// that declares no dependencies: a clean scan, not a failed one.
+    #[must_use]
+    pub const fn audit_is_osv_scanner(self) -> bool {
+        matches!(self, Self::Maven | Self::Gradle | Self::SwiftPm)
     }
 
     /// True once this manager's settings checks and advisory parser are ported
@@ -242,6 +360,10 @@ impl Manager {
                 | Self::Cargo
                 | Self::Composer
                 | Self::Bundler
+                | Self::Maven
+                | Self::Gradle
+                | Self::SwiftPm
+                | Self::Cocoapods
         )
     }
 
@@ -256,7 +378,18 @@ impl Manager {
             Self::Bun | Self::Uv | Self::Cargo => Some(ConfigFormat::Toml),
             Self::Composer => Some(ConfigFormat::Json),
             Self::Bundler => Some(ConfigFormat::BundleConfig),
-            Self::Poetry | Self::Pip | Self::Pipenv => None,
+            // pom.xml is too structured to rewrite safely; `.mvn/maven.config`
+            // is one CLI argument per line and is the only file `--fix` touches.
+            Self::Maven => Some(ConfigFormat::MavenConfig),
+            // Gradle build scripts, Package.swift and a Podfile are programs
+            // (Groovy/Kotlin, Swift, Ruby); `--fix` does not rewrite code, so
+            // every finding about them is advice.
+            Self::Gradle
+            | Self::SwiftPm
+            | Self::Cocoapods
+            | Self::Poetry
+            | Self::Pip
+            | Self::Pipenv => None,
         }
     }
 
@@ -301,8 +434,11 @@ impl Manager {
             Self::Cargo => Some(".cargo/config.toml"),
             Self::Composer => Some("composer.json"),
             Self::Bundler => Some(".bundle/config"),
+            Self::Maven => Some(".mvn/maven.config"),
             // uv's write target depends on which config exists; see write_target
             Self::Uv => None,
+            // build scripts and manifests are code; see config_format
+            Self::Gradle | Self::SwiftPm | Self::Cocoapods => None,
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -369,7 +505,9 @@ mod tests {
         for m in Manager::ALL {
             assert_eq!(Manager::from_name(m.name()), Some(m));
         }
-        assert_eq!(Manager::from_name("maven"), None);
+        assert_eq!(Manager::from_name("ant"), None);
+        assert_eq!(Manager::from_name("gradle"), Some(Manager::Gradle));
+        assert_eq!(Manager::from_name("gradlew"), None);
     }
 
     #[test]
@@ -410,11 +548,17 @@ mod tests {
         }
     }
 
+    /// Managers with a lockfile format must be able to name it and report it
+    /// missing. Maven is the one writable manager with no lockfile format at
+    /// all, so `lockfile.missing` can never fire for it rather than firing
+    /// with an invented filename.
     #[test]
     fn every_writable_manager_has_a_default_config_and_lockfile() {
+        assert_eq!(Manager::Maven.lockfile_names(), &[] as &[&str]);
+        assert_eq!(Manager::Maven.lockfile_required_message(), None);
         for m in Manager::ALL
             .into_iter()
-            .filter(|m| m.config_format().is_some())
+            .filter(|m| m.config_format().is_some() && *m != Manager::Maven)
         {
             assert!(
                 m.default_lockfile_path(std::path::Path::new("/p"))
@@ -450,8 +594,82 @@ mod tests {
     }
 
     #[test]
+    fn appending_a_lockfile_implies_requiring_one() {
+        for m in Manager::ALL {
+            if m.audit_appends_lockfile() {
+                assert!(m.audit_requires_lockfile(), "{}", m.name());
+            }
+        }
+        assert!(Manager::SwiftPm.audit_requires_lockfile());
+        assert!(!Manager::Maven.audit_requires_lockfile());
+    }
+
+    #[test]
+    fn osv_scanner_managers_are_exactly_those_whose_binary_is_osv_scanner() {
+        for m in Manager::ALL {
+            assert_eq!(
+                m.audit_is_osv_scanner(),
+                m.binary() == Some("osv-scanner"),
+                "{}",
+                m.name()
+            );
+        }
+    }
+
+    #[test]
     fn bundler_audits_via_bundle_audit_binary() {
         assert_eq!(Manager::Bundler.binary(), Some("bundle-audit"));
+    }
+
+    #[test]
+    fn gradle_audits_via_osv_scanner_and_is_never_written() {
+        assert_eq!(Manager::Gradle.binary(), Some("osv-scanner"));
+        assert_eq!(
+            Manager::Gradle.audit_argv(),
+            Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--recursive",
+                "."
+            ])
+        );
+        assert_eq!(Manager::Gradle.config_format(), None);
+        assert_eq!(Manager::Gradle.write_target(Path::new("/p")), None);
+        assert!(Manager::Gradle.audit_requires_lockfile());
+        assert!(!Manager::Gradle.audit_appends_lockfile());
+        assert!(!Manager::Npm.audit_requires_lockfile());
+        assert!(Manager::Gradle.ported());
+        assert_eq!(
+            Manager::Gradle.lockfile_required_message().unwrap(),
+            "gradle.lockfile or gradle/verification-metadata.xml is required"
+        );
+        assert_eq!(
+            Manager::Gradle.default_lockfile_path(Path::new("/p")),
+            Some(PathBuf::from("/p/gradle.lockfile"))
+        );
+    }
+
+    #[test]
+    fn swift_managers_are_unwritable_and_only_swiftpm_audits() {
+        for m in [Manager::SwiftPm, Manager::Cocoapods] {
+            assert_eq!(m.config_format(), None);
+            assert_eq!(m.write_target(std::path::Path::new("/p")), None);
+            assert!(m.ported());
+        }
+        assert_eq!(Manager::SwiftPm.binary(), Some("osv-scanner"));
+        assert!(Manager::SwiftPm.audit_appends_lockfile());
+        assert_eq!(Manager::Cocoapods.binary(), None);
+        assert_eq!(Manager::Cocoapods.audit_argv(), None);
+        assert!(!Manager::Npm.audit_appends_lockfile());
+        assert_eq!(
+            Manager::SwiftPm.lockfile_required_message().unwrap(),
+            "Package.resolved is required"
+        );
+        assert_eq!(Manager::from_name("swiftpm"), Some(Manager::SwiftPm));
+        assert_eq!(Manager::from_name("cocoapods"), Some(Manager::Cocoapods));
     }
 
     #[test]
@@ -487,6 +705,29 @@ mod tests {
             (
                 Manager::Composer,
                 vec!["composer", "audit", "--format", "json", "--locked"],
+            ),
+            (
+                Manager::Maven,
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "-L",
+                    "pom.xml",
+                ],
+            ),
+            (
+                Manager::SwiftPm,
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "--lockfile",
+                ],
             ),
         ];
         for (m, argv) in expect {

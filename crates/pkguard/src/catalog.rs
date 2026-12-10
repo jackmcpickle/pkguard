@@ -60,8 +60,7 @@ const AGENTIC_CATALOG: &[(&str, &str, &str, &str)] = &[
 ];
 
 fn help_text(help: Option<&clap::builder::StyledStr>) -> String {
-    help.map(std::string::ToString::to_string)
-        .unwrap_or_default()
+    help.map_or_else(String::new, std::string::ToString::to_string)
 }
 
 fn flag_value(arg: &clap::Arg) -> Value {
@@ -286,7 +285,7 @@ mod tests {
         let pnpm = managers.iter().find(|m| m["name"] == "pnpm").unwrap();
         assert_eq!(pnpm["auditArgv"], json!(["pnpm", "audit", "--json"]));
         assert_eq!(pnpm["ported"], true);
-        for name in ["yarn", "bun", "uv", "cargo", "composer", "bundler"] {
+        for name in ["yarn", "bun", "uv", "cargo", "composer", "bundler", "maven"] {
             let manager = managers.iter().find(|m| m["name"] == name).unwrap();
             assert_eq!(manager["ported"], true, "{name}");
         }

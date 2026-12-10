@@ -34,6 +34,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 toml = "1"
 toml_edit = "0.25"
+# Read-only XML DOM for Maven pom.xml / settings.xml. Zero dependencies, never
+# resolves external entities, and rejects DTDs by default.
+roxmltree = "0.21"
 thiserror = "2"
 semver = "1"
 sha2 = "0.11"

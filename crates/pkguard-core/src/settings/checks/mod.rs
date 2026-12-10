@@ -10,14 +10,16 @@ pub mod provenance;
 pub mod registry;
 pub mod scripts;
 pub mod source;
+pub mod version;
 
 use crate::clock::Clock;
 use crate::config::ResolvedSettings;
 use crate::discover::{DetectedManager, Project};
 use crate::findings::{Finding, FindingKind, Severity};
 use crate::fix::{ConfigEdit, ConfigFormat, SettingsFix};
-use crate::format::{bundle_config, npmrc, yaml};
+use crate::format::{bundle_config, gradle, npmrc, yaml};
 use crate::manager::{Manager, PackageManagerPin};
+use crate::maven::{self, MavenProject};
 use crate::policy::Preset;
 use crate::settings::ProjectFacts;
 use std::collections::BTreeMap;
@@ -231,8 +233,7 @@ pub fn npm_settings(
 ) -> Vec<Finding> {
     let npmrc_path = config_path_for(project_root, manager);
     let npmrc: BTreeMap<String, String> = std::fs::read_to_string(&npmrc_path)
-        .map(|raw| npmrc::parse(&raw))
-        .unwrap_or_default();
+        .map_or_else(|_| BTreeMap::new(), |raw| npmrc::parse(&raw));
     let manifest = manifest_json(project_root);
     let preset = settings.preset;
 
@@ -885,6 +886,371 @@ pub fn bundler_settings(
     findings
 }
 
+/// Plaintext repository URLs, one finding per file that declares any. Maven
+/// 3.8.1+ blocks external `http://` repositories by default, but only through
+/// a mirror in the global settings that a user or CI image can replace. The
+/// wrapper's own URLs are `pm.wrapper-insecure` (see `pm_pin::maven_wrapper`).
+fn maven_http_repositories(project: &MavenProject, preset: crate::policy::Preset) -> Vec<Finding> {
+    let poms = project.reactor.iter().map(|pom| {
+        let urls: Vec<String> = pom.repositories.iter().map(|r| r.url.clone()).collect();
+        (pom.path.clone(), urls)
+    });
+    let settings = project.settings.as_ref().map(|settings| {
+        let urls: Vec<String> = settings
+            .mirrors
+            .iter()
+            .map(|m| m.url.clone())
+            .chain(settings.repositories.iter().map(|r| r.url.clone()))
+            .collect();
+        (settings.path.clone(), urls)
+    });
+    poms.chain(settings)
+        .filter_map(|(path, urls)| {
+            let url = urls
+                .iter()
+                .find(|u| u.trim().to_ascii_lowercase().starts_with("http://"))?;
+            Some(advice_finding(
+                "registry.unpinned",
+                format!(
+                    "Maven repositories must use https ({})",
+                    maven::redact_url(url.trim())
+                ),
+                pin_severity(preset),
+                &path,
+                Manager::Maven,
+            ))
+        })
+        .collect()
+}
+
+/// The Maven settings audit: the reactor's POMs, `.mvn/maven.config`, the
+/// wrapper's properties, and a project-local `settings.xml`.
+///
+/// Maven has no lockfile and no install scripts or release-age setting, so
+/// those families do not apply. Only `.mvn/maven.config` is ever written.
+#[must_use]
+pub fn maven_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    let project = MavenProject::read(project_root);
+    let preset = settings.preset;
+    let config_path = Manager::Maven
+        .write_target(project_root)
+        .map_or_else(|| project_root.join(maven::MAVEN_CONFIG), |(path, _)| path);
+    let pom_path = config_path_for(project_root, manager);
+    let wrapper_path = project_root.join(maven::WRAPPER_PROPERTIES);
+
+    let mut findings = Vec::new();
+    findings.extend(integrity::maven_checksums(&project, &config_path, preset));
+    findings.extend(pm_pin::maven_wrapper(
+        project.wrapper.as_ref(),
+        &wrapper_path,
+        preset,
+    ));
+    findings.extend(pm_pin::maven_check(
+        settings.require_pm_pin,
+        project.wrapper.as_ref(),
+        preset,
+        &wrapper_path,
+    ));
+    findings.extend(maven_http_repositories(&project, preset));
+    // One repository manager in front of everything: a mirror that catches
+    // `*` in the project's own settings.xml.
+    let mirror = project
+        .settings
+        .as_ref()
+        .and_then(|s| s.mirrors.iter().find(|m| m.catches_all()));
+    findings.extend(registry::check(
+        mirror.map(|m| m.url.as_str()),
+        settings,
+        "Maven downloads must go through one repository: add a settings.xml mirror with mirrorOf \"*\" and pass it with -s in .mvn/maven.config",
+        project.settings.as_ref().map_or(&pom_path, |s| &s.path),
+        Manager::Maven,
+        None,
+    ));
+    findings.extend(version::maven_checks(&project));
+    findings
+}
+
+/// One Gradle build script (settings, build, or applied `*.gradle` file),
+/// lexed once and shared by every check family that reads it.
+#[derive(Debug, Clone)]
+pub struct GradleScript {
+    pub path: std::path::PathBuf,
+    pub script: gradle::Script,
+    /// `script.code()`, computed once: most checks only search tokens.
+    pub code: String,
+}
+
+impl GradleScript {
+    #[must_use]
+    pub fn new(path: std::path::PathBuf, script: gradle::Script) -> Self {
+        let code = script.code();
+        Self { path, script, code }
+    }
+
+    fn read(path: std::path::PathBuf) -> Option<Self> {
+        let raw = std::fs::read_to_string(&path).ok()?;
+        Some(Self::new(path, gradle::Script::parse(&raw)))
+    }
+}
+
+fn is_gradle_script_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext == "gradle")
+        || name.ends_with(".gradle.kts")
+}
+
+fn is_version_catalog_name(name: &str) -> bool {
+    name.ends_with(".versions.toml")
+}
+
+/// Where the settings script is, or would be: the existing one, else the
+/// spelling that matches the root build script's DSL.
+fn gradle_settings_path(project_root: &Path) -> std::path::PathBuf {
+    let kts = project_root.join("settings.gradle.kts");
+    let groovy = project_root.join("settings.gradle");
+    if kts.is_file() {
+        kts
+    } else if groovy.is_file() || project_root.join("build.gradle").is_file() {
+        groovy
+    } else {
+        kts
+    }
+}
+
+/// The Gradle settings audit. Every finding is advice: build scripts are code
+/// and `Manager::Gradle` has no config format, so nothing here is fixable.
+pub fn gradle_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    let preset = settings.preset;
+    let settings_path = gradle_settings_path(project_root);
+    let settings_script = GradleScript::read(settings_path.clone());
+    // Every script in the build — subprojects, `buildSrc`, and applied
+    // scripts such as `dependencies.gradle` — since any of them can declare a
+    // repository or a dependency.
+    let scripts: Vec<GradleScript> =
+        crate::discover::gradle_build_files(project_root, &|name| is_gradle_script_name(name))
+            .into_iter()
+            .filter_map(GradleScript::read)
+            .collect();
+    let catalogs: Vec<(std::path::PathBuf, toml::Value)> =
+        crate::discover::gradle_build_files(project_root, &is_version_catalog_name)
+            .into_iter()
+            .filter_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                let value = toml::from_str(&raw).ok()?;
+                Some((path, value))
+            })
+            .collect();
+    let wrapper_path = project_root.join("gradle/wrapper/gradle-wrapper.properties");
+    let wrapper = std::fs::read_to_string(&wrapper_path)
+        .ok()
+        .map(|raw| gradle::parse_properties(&raw));
+    let verification_path = project_root.join("gradle/verification-metadata.xml");
+    let verification = std::fs::read_to_string(&verification_path)
+        .ok()
+        .map(|raw| gradle::verification_config(&raw));
+    let locked = manager.lockfile_path.as_deref().is_some_and(Path::is_file);
+
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile,
+        locked,
+        &lockfile_path_for(project_root, manager),
+        Manager::Gradle,
+    ));
+    findings.extend(version::gradle_checks(&scripts, &catalogs, locked));
+    findings.extend(integrity::gradle_verification(
+        verification,
+        &verification_path,
+        preset,
+    ));
+    findings.extend(pm_pin::gradle_wrapper(
+        settings.require_pm_pin,
+        wrapper.as_ref(),
+        &wrapper_path,
+        preset,
+    ));
+    findings.extend(registry::gradle_repositories_mode(
+        settings_script.as_ref(),
+        &settings_path,
+        preset,
+    ));
+    findings.extend(registry::gradle_insecure_repositories(&scripts));
+    findings.extend(registry::gradle_deprecated_repositories(&scripts, preset));
+    findings.extend(source::gradle_maven_local(&scripts, preset));
+    findings
+}
+
+/// Plaintext URLs across several lists, each reported once.
+fn plaintext_urls<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = Vec::new();
+    for url in urls {
+        if crate::manifest::is_plaintext_url(url) && !seen.iter().any(|s: &String| s == url) {
+            seen.push(url.to_string());
+        }
+    }
+    seen
+}
+
+/// The `SwiftPM` settings audit, over `Package.swift` (or, for an Xcode project
+/// without one, `project.pbxproj`) and `Package.resolved`.
+///
+/// Both manifests are code, so nothing here is fixable.
+pub fn swiftpm_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    use crate::manifest::swiftpm::{self, Requirement};
+    let manifest_path = config_path_for(project_root, manager);
+    let lockfile_path = lockfile_path_for(project_root, manager);
+    let deps = swiftpm::read_dependencies(&manifest_path);
+    let pins = std::fs::read_to_string(&lockfile_path)
+        .ok()
+        .and_then(|raw| swiftpm::parse_package_resolved(&raw))
+        .unwrap_or_default();
+
+    // SwiftPM writes no Package.resolved when nothing remote is declared — a
+    // package with only local `path:` dependencies (typical of the feature
+    // packages inside a modular app) has nothing to lock. A manifest this
+    // parser could not read is given the benefit of the doubt only when it
+    // also has no lockfile.
+    let has_remote_deps = deps.iter().any(|d| d.requirement != Requirement::Local);
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile && has_remote_deps,
+        manager.lockfile_path.as_deref().is_some_and(Path::is_file),
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    let branch_deps: Vec<String> = deps
+        .iter()
+        .filter(|d| d.requirement == Requirement::Branch)
+        .map(|d| d.name.clone())
+        .collect();
+    findings.extend(source::branch_ref(
+        &branch_deps,
+        settings.preset,
+        &manifest_path,
+        Manager::SwiftPm,
+    ));
+    let unversioned: Vec<String> = pins
+        .iter()
+        .filter(|p| p.version.is_none())
+        .map(|p| p.identity.clone())
+        .collect();
+    findings.extend(source::unversioned(
+        &unversioned,
+        settings.preset,
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    let declared = plaintext_urls(deps.iter().filter_map(|d| d.url.as_deref()));
+    findings.extend(registry::plaintext_sources(
+        &declared,
+        &manifest_path,
+        Manager::SwiftPm,
+    ));
+    // Transitive dependencies only show up in the lockfile.
+    let resolved: Vec<String> = plaintext_urls(pins.iter().map(|p| p.location.as_str()))
+        .into_iter()
+        .filter(|url| !declared.contains(url))
+        .collect();
+    findings.extend(registry::plaintext_sources(
+        &resolved,
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    findings
+}
+
+/// The `CocoaPods` settings audit, over `Podfile` and `Podfile.lock`.
+///
+/// A Podfile is Ruby, so nothing here is fixable.
+pub fn cocoapods_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    use crate::manifest::cocoapods;
+    let podfile_path = config_path_for(project_root, manager);
+    let lockfile_path = lockfile_path_for(project_root, manager);
+    let lockfile_present = manager.lockfile_path.as_deref().is_some_and(Path::is_file);
+    let podfile = std::fs::read_to_string(&podfile_path).map_or_else(
+        |_| cocoapods::Podfile::default(),
+        |raw| cocoapods::parse_podfile(&raw),
+    );
+
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile,
+        lockfile_present,
+        &lockfile_path,
+        Manager::Cocoapods,
+    ));
+    if lockfile_present {
+        if let Some(lock) = std::fs::read_to_string(&lockfile_path)
+            .ok()
+            .and_then(|raw| cocoapods::parse_podfile_lock(&raw))
+        {
+            let mut missing: Vec<String> = Vec::new();
+            for pod in &podfile.pods {
+                if !lock.dependencies.contains(&pod.name) && !missing.contains(&pod.name) {
+                    missing.push(pod.name.clone());
+                }
+            }
+            findings.extend(lockfile::out_of_sync(
+                &missing,
+                &lockfile_path,
+                Manager::Cocoapods,
+            ));
+        }
+    }
+    let branch_pods: Vec<String> = podfile
+        .pods
+        .iter()
+        .filter(|pod| pod.follows_branch())
+        .map(|pod| pod.name.clone())
+        .collect();
+    findings.extend(source::branch_ref(
+        &branch_pods,
+        settings.preset,
+        &podfile_path,
+        Manager::Cocoapods,
+    ));
+    if podfile.sources.is_empty() {
+        findings.push(setting_finding(
+            "registry.unpinned",
+            "Podfile must name its spec repos with source lines",
+            pin_severity(settings.preset),
+            &podfile_path,
+            Manager::Cocoapods,
+        ));
+    }
+    let insecure = plaintext_urls(
+        podfile
+            .sources
+            .iter()
+            .map(String::as_str)
+            .chain(podfile.pods.iter().filter_map(|pod| pod.git.as_deref()))
+            .chain(podfile.pods.iter().filter_map(|pod| pod.podspec.as_deref())),
+    );
+    findings.extend(registry::plaintext_sources(
+        &insecure,
+        &podfile_path,
+        Manager::Cocoapods,
+    ));
+    findings
+}
+
 #[cfg(test)]
 mod composer_security_tests {
     use super::*;
@@ -904,7 +1270,7 @@ mod composer_security_tests {
         assert!(s.advisories_block);
         assert!(!s.advisories_ignore);
         assert!(s.malware_block);
-        assert!(s.http_repos.is_empty());
+        assert_eq!(s.http_repos, Vec::<String>::new());
     }
 
     #[test]

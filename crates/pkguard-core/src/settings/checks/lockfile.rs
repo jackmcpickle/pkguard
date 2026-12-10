@@ -24,6 +24,27 @@ pub fn check(required: bool, present: bool, path: &Path, manager: Manager) -> Ve
     )]
 }
 
+/// `lockfile.out-of-sync`: the manifest declares dependencies the lockfile
+/// has never recorded, so the next install resolves them fresh rather than
+/// from the lock.
+#[must_use]
+pub fn out_of_sync(missing: &[String], lockfile_path: &Path, manager: Manager) -> Vec<Finding> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let names = missing.join(", ");
+    vec![setting_finding(
+        "lockfile.out-of-sync",
+        format!(
+            "{} lockfile does not record dependencies the manifest declares: {names}",
+            manager.name()
+        ),
+        Severity::Moderate,
+        lockfile_path,
+        manager,
+    )]
+}
+
 #[must_use]
 pub fn leftover(path: &Path, manager: Manager) -> Finding {
     Finding {
