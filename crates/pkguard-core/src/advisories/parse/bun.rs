@@ -117,8 +117,7 @@ pub fn parse_bun_audit(
         .flat_map(|(package, advisories)| {
             advisories
                 .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
+                .map_or(&[][..], Vec::as_slice)
                 .iter()
                 .map(move |advisory| finding(package, advisory, lockfile_path))
         })
@@ -242,12 +241,12 @@ mod tests {
 
     #[test]
     fn an_empty_report_is_zero_findings_not_an_error() {
-        assert!(parse("{}").is_empty());
+        assert_eq!(parse("{}"), Vec::<Finding>::new());
     }
 
     #[test]
     fn prose_output_with_no_json_is_zero_findings_not_an_error() {
-        assert!(parse("No vulnerabilities found\n").is_empty());
+        assert_eq!(parse("No vulnerabilities found\n"), Vec::<Finding>::new());
     }
 
     #[test]

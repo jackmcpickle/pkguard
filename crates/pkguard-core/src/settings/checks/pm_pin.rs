@@ -145,15 +145,17 @@ mod tests {
 
     #[test]
     fn nothing_is_reported_when_the_pin_is_not_required() {
-        assert!(check(
-            false,
-            None,
-            Manager::Npm,
-            Preset::Strict,
-            Path::new("/p"),
-            None
-        )
-        .is_empty());
+        assert_eq!(
+            check(
+                false,
+                None,
+                Manager::Npm,
+                Preset::Strict,
+                Path::new("/p"),
+                None
+            ),
+            Vec::<Finding>::new()
+        );
     }
 
     #[test]

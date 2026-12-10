@@ -574,7 +574,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(root, None), &findings);
-        assert!(plan.files.is_empty());
+        assert_eq!(plan.files, Vec::<(PathBuf, String)>::new());
         assert_eq!(plan.skipped, vec![(escaped, SkipReason::Forbidden)]);
     }
 
@@ -664,7 +664,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(root, None), &findings);
-        assert!(plan.files.is_empty());
+        assert_eq!(plan.files, Vec::<(PathBuf, String)>::new());
         assert_eq!(
             plan.skipped,
             vec![(PathBuf::from("~/.npmrc"), SkipReason::Forbidden)]
@@ -685,7 +685,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(&root, None), &findings);
-        assert!(!plan.files.is_empty());
+        assert_ne!(plan.files, Vec::<(PathBuf, String)>::new());
         fs::remove_file(&npmrc).unwrap();
         std::os::unix::fs::symlink(&outside, &npmrc).unwrap();
         let result = apply_fixes(
@@ -696,8 +696,8 @@ mod tests {
             ApplyMode::Write,
         )
         .await;
-        assert!(result.written.is_empty());
-        assert!(result.changes.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
+        assert_eq!(result.changes, Vec::<PlannedChange>::new());
         assert_eq!(result.skipped, vec![(npmrc, SkipReason::Forbidden)]);
         assert!(
             !outside.exists(),
@@ -722,7 +722,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(&root, None), &findings);
-        assert!(!plan.files.is_empty());
+        assert_ne!(plan.files, Vec::<(PathBuf, String)>::new());
         fs::remove_file(&npmrc).unwrap();
         fs::remove_dir(&pkg).unwrap();
         std::os::unix::fs::symlink(&outside, &pkg).unwrap();
@@ -734,8 +734,8 @@ mod tests {
             ApplyMode::Write,
         )
         .await;
-        assert!(result.written.is_empty());
-        assert!(result.changes.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
+        assert_eq!(result.changes, Vec::<PlannedChange>::new());
         assert_eq!(result.skipped, vec![(npmrc, SkipReason::Forbidden)]);
         assert!(
             !outside.join(".npmrc").exists(),
@@ -867,7 +867,10 @@ mod tests {
 
             assert!(write_inside_root(&npmrc, "ignore-scripts=true\n", root).is_ok());
             assert_eq!(fs::read_to_string(&npmrc).unwrap(), "ignore-scripts=true\n");
-            assert!(tmp_residue(root.join("nested/deep").as_path()).is_empty());
+            assert_eq!(
+                tmp_residue(root.join("nested/deep").as_path()),
+                Vec::<PathBuf>::new()
+            );
         }
 
         #[test]
@@ -895,7 +898,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(root, Some(root)), &findings);
-        assert!(!plan.changes.is_empty());
+        assert_ne!(plan.changes, Vec::<PlannedChange>::new());
         let result = apply_fixes(
             &project(root, Some(root)),
             &plan,
@@ -905,7 +908,7 @@ mod tests {
         )
         .await;
         assert_eq!(result.blocked, Some(Blocked::DirtyGit(root.to_path_buf())));
-        assert!(result.written.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
         assert_eq!(result.changes, plan.changes);
         assert_eq!(
             fs::read_to_string(root.join(".npmrc")).unwrap(),
@@ -974,8 +977,8 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(root, None), &findings);
-        assert!(plan.files.is_empty());
-        assert!(plan.changes.is_empty());
+        assert_eq!(plan.files, Vec::<(PathBuf, String)>::new());
+        assert_eq!(plan.changes, Vec::<PlannedChange>::new());
         let result = apply_fixes(
             &project(root, None),
             &plan,
@@ -985,7 +988,7 @@ mod tests {
         )
         .await;
         assert_eq!(result.blocked, Some(Blocked::Nothing));
-        assert!(result.written.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
         let after = fs::metadata(&path)
             .unwrap()
             .modified()
@@ -1003,7 +1006,7 @@ mod tests {
             vec![ConfigEdit::set("ignore-scripts", true)],
         )];
         let plan = plan_fixes(&project(root, None), &findings);
-        assert!(!plan.changes.is_empty());
+        assert_ne!(plan.changes, Vec::<PlannedChange>::new());
         let result = apply_fixes(
             &project(root, None),
             &plan,
@@ -1012,7 +1015,7 @@ mod tests {
             ApplyMode::Write,
         )
         .await;
-        assert!(result.written.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
         assert!(
             result.changes.is_empty(),
             "failed writes must not appear as fixed: {:?}",
@@ -1079,7 +1082,7 @@ mod tests {
         let proj = project(root, None);
         let plan = plan_fixes(&proj, &findings);
         let first = apply_fixes(&proj, &plan, &CannedRunner::new(), false, ApplyMode::Write).await;
-        assert!(!first.written.is_empty());
+        assert_ne!(first.written, Vec::<PathBuf>::new());
 
         let findings = audit_manager_settings(
             root,
@@ -1096,7 +1099,7 @@ mod tests {
         );
         let second = apply_fixes(&proj, &plan, &CannedRunner::new(), false, ApplyMode::Write).await;
         assert_eq!(second.blocked, Some(Blocked::Nothing));
-        assert!(second.written.is_empty());
+        assert_eq!(second.written, Vec::<PathBuf>::new());
     }
 
     #[tokio::test]
@@ -1118,7 +1121,7 @@ mod tests {
         )
         .await;
 
-        assert!(result.written.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
         assert_eq!(result.changes, plan.changes);
         assert_eq!(result.blocked, None);
         assert_eq!(
@@ -1150,8 +1153,8 @@ mod tests {
         .await;
 
         assert_eq!(result.blocked, None);
-        assert!(!result.changes.is_empty());
-        assert!(result.written.is_empty());
+        assert_ne!(result.changes, Vec::<PlannedChange>::new());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
     }
 
     #[tokio::test]
@@ -1227,7 +1230,7 @@ mod tests {
         )
         .await;
 
-        assert!(result.written.is_empty());
+        assert_eq!(result.written, Vec::<PathBuf>::new());
         assert!(result.changes.is_empty(), "a failed write is not a fix");
         assert_eq!(
             result.skipped,

@@ -60,8 +60,7 @@ const AGENTIC_CATALOG: &[(&str, &str, &str, &str)] = &[
 ];
 
 fn help_text(help: Option<&clap::builder::StyledStr>) -> String {
-    help.map(std::string::ToString::to_string)
-        .unwrap_or_default()
+    help.map_or_else(String::new, std::string::ToString::to_string)
 }
 
 fn flag_value(arg: &clap::Arg) -> Value {

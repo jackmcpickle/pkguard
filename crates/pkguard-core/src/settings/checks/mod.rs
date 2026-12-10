@@ -233,8 +233,7 @@ pub fn npm_settings(
 ) -> Vec<Finding> {
     let npmrc_path = config_path_for(project_root, manager);
     let npmrc: BTreeMap<String, String> = std::fs::read_to_string(&npmrc_path)
-        .map(|raw| npmrc::parse(&raw))
-        .unwrap_or_default();
+        .map_or_else(|_| BTreeMap::new(), |raw| npmrc::parse(&raw));
     let manifest = manifest_json(project_root);
     let preset = settings.preset;
 
@@ -1001,7 +1000,7 @@ mod composer_security_tests {
         assert!(s.advisories_block);
         assert!(!s.advisories_ignore);
         assert!(s.malware_block);
-        assert!(s.http_repos.is_empty());
+        assert_eq!(s.http_repos, Vec::<String>::new());
     }
 
     #[test]
