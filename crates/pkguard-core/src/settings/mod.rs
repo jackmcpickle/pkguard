@@ -947,12 +947,39 @@ registry: https://registry.npmjs.org/
         )
         .unwrap();
         let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
-        assert_eq!(codes(&findings), vec!["integrity.wrapper-unverified"]);
-        assert_eq!(findings[0].severity, Severity::Moderate);
+        assert_eq!(codes(&findings), vec!["pm.wrapper-unverified"]);
+        // The same severity as Gradle's unverified wrapper: a pin, so advice
+        // under standard and a gate under strict.
+        assert_eq!(findings[0].severity, Severity::Info);
         assert!(!findings[0].fixable);
         assert_eq!(
             findings[0].message,
             "maven-wrapper.properties must set distributionSha256Sum and wrapperSha256Sum"
+        );
+    }
+
+    #[test]
+    fn maven_wrapper_over_plain_http_is_insecure_not_a_registry_finding() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "distributionUrl=http://user:pw@repo.example.com/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\ndistributionSha256Sum=7a9cdf674fc1703d6382f5f330b3d110ea1b512b51f1652846d9e4e8a588d766\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(codes(&findings), vec!["pm.wrapper-insecure"]);
+        assert_eq!(findings[0].severity, Severity::High);
+        assert!(
+            !findings[0].message.contains("pw"),
+            "{}",
+            findings[0].message
+        );
+        assert_eq!(
+            findings[0].path,
+            fx.root
+                .join(".mvn/wrapper/maven-wrapper.properties")
+                .to_string_lossy()
         );
     }
 
@@ -1086,7 +1113,7 @@ registry: https://registry.npmjs.org/
             paths
         };
         assert_eq!(
-            paths("lockfile.dynamic-version"),
+            paths("version.range"),
             vec![
                 fx.root
                     .join("dependencies.gradle")
@@ -1109,7 +1136,7 @@ registry: https://registry.npmjs.org/
         // locked, so dynamic versions are advice
         assert!(findings
             .iter()
-            .filter(|f| f.code == "lockfile.dynamic-version")
+            .filter(|f| f.code == "version.range")
             .all(|f| f.severity == Severity::Info));
     }
 

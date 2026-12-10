@@ -103,6 +103,72 @@ pub fn maven_check(
     )]
 }
 
+/// The Maven wrapper's downloads, checked like the Gradle wrapper's:
+///
+/// - a `distributionUrl` / `wrapperUrl` without the matching
+///   `distributionSha256Sum` / `wrapperSha256Sum` → `pm.wrapper-unverified`:
+///   the wrapper downloads Maven (and, for the jar-based wrapper, itself) and
+///   runs it unchecked;
+/// - either URL over plain http → `pm.wrapper-insecure`, always high.
+///
+/// Not fixable: the right hash comes from the download, which pkguard never
+/// fetches. `wrapper` is the parsed properties file, `None` when it does not
+/// exist (that case is `maven_check`'s `pm.unpinned`).
+#[must_use]
+pub fn maven_wrapper(
+    wrapper: Option<&BTreeMap<String, String>>,
+    wrapper_path: &Path,
+    preset: Preset,
+) -> Vec<Finding> {
+    let Some(wrapper) = wrapper else {
+        return Vec::new();
+    };
+    let url_of = |key: &str| wrapper.get(key).map(|u| u.trim()).filter(|u| !u.is_empty());
+    let mut findings = Vec::new();
+    if let Some(url) = ["distributionUrl", "wrapperUrl"]
+        .into_iter()
+        .filter_map(url_of)
+        .find(|u| is_plain_http(u))
+    {
+        findings.push(setting_finding(
+            "pm.wrapper-insecure",
+            format!(
+                "maven wrapper downloads must use https ({})",
+                crate::maven::redact_url(url)
+            ),
+            Severity::High,
+            wrapper_path,
+            Manager::Maven,
+        ));
+    }
+    let missing: Vec<&str> = [
+        ("distributionUrl", "distributionSha256Sum"),
+        ("wrapperUrl", "wrapperSha256Sum"),
+    ]
+    .into_iter()
+    .filter(|(url, sum)| url_of(url).is_some() && url_of(sum).is_none())
+    .map(|(_, sum)| sum)
+    .collect();
+    if !missing.is_empty() {
+        findings.push(setting_finding(
+            "pm.wrapper-unverified",
+            format!(
+                "maven-wrapper.properties must set {}",
+                missing.join(" and ")
+            ),
+            pin_severity(preset),
+            wrapper_path,
+            Manager::Maven,
+        ));
+    }
+    findings
+}
+
+fn is_plain_http(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+}
+
 /// The Gradle wrapper is Gradle's version pin: `gradlew` downloads exactly
 /// the distribution `gradle-wrapper.properties` names.
 ///
@@ -135,10 +201,7 @@ pub fn gradle_wrapper(
     };
     let mut findings = Vec::new();
     let url = props.get("distributionUrl").map_or("", |url| url.trim());
-    if url
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-    {
+    if is_plain_http(url) {
         findings.push(setting_finding(
             "pm.wrapper-insecure",
             format!("gradle wrapper distributionUrl must use https ({url})"),

@@ -888,12 +888,9 @@ pub fn bundler_settings(
 
 /// Plaintext repository URLs, one finding per file that declares any. Maven
 /// 3.8.1+ blocks external `http://` repositories by default, but only through
-/// a mirror in the global settings that a user or CI image can replace.
-fn maven_http_repositories(
-    project: &MavenProject,
-    wrapper_path: &Path,
-    preset: crate::policy::Preset,
-) -> Vec<Finding> {
+/// a mirror in the global settings that a user or CI image can replace. The
+/// wrapper's own URLs are `pm.wrapper-insecure` (see `pm_pin::maven_wrapper`).
+fn maven_http_repositories(project: &MavenProject, preset: crate::policy::Preset) -> Vec<Finding> {
     let poms = project.reactor.iter().map(|pom| {
         let urls: Vec<String> = pom.repositories.iter().map(|r| r.url.clone()).collect();
         (pom.path.clone(), urls)
@@ -907,15 +904,7 @@ fn maven_http_repositories(
             .collect();
         (settings.path.clone(), urls)
     });
-    let wrapper = project.wrapper.as_ref().map(|wrapper| {
-        let urls: Vec<String> = ["distributionUrl", "wrapperUrl"]
-            .iter()
-            .filter_map(|key| wrapper.get(*key).cloned())
-            .collect();
-        (wrapper_path.to_path_buf(), urls)
-    });
     poms.chain(settings)
-        .chain(wrapper)
         .filter_map(|(path, urls)| {
             let url = urls
                 .iter()
@@ -955,14 +944,18 @@ pub fn maven_settings(
 
     let mut findings = Vec::new();
     findings.extend(integrity::maven_checksums(&project, &config_path, preset));
-    findings.extend(integrity::maven_wrapper(&project, &wrapper_path));
+    findings.extend(pm_pin::maven_wrapper(
+        project.wrapper.as_ref(),
+        &wrapper_path,
+        preset,
+    ));
     findings.extend(pm_pin::maven_check(
         settings.require_pm_pin,
         project.wrapper.as_ref(),
         preset,
         &wrapper_path,
     ));
-    findings.extend(maven_http_repositories(&project, &wrapper_path, preset));
+    findings.extend(maven_http_repositories(&project, preset));
     // One repository manager in front of everything: a mirror that catches
     // `*` in the project's own settings.xml.
     let mirror = project
@@ -1073,9 +1066,7 @@ pub fn gradle_settings(
         &lockfile_path_for(project_root, manager),
         Manager::Gradle,
     ));
-    findings.extend(lockfile::gradle_dynamic_versions(
-        &scripts, &catalogs, locked,
-    ));
+    findings.extend(version::gradle_checks(&scripts, &catalogs, locked));
     findings.extend(integrity::gradle_verification(
         verification,
         &verification_path,

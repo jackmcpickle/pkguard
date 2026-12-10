@@ -235,19 +235,19 @@ For maven, from the reactor's `pom.xml` files, `.mvn/maven.config`, `.mvn/wrappe
 | Family | Settings |
 |---|---|
 | integrity | `--strict-checksums` in `.mvn/maven.config` (Maven's default only warns); `--lax-checksums` or a repository `checksumPolicy` other than `fail` is high |
-| integrity | wrapper `distributionUrl` / `wrapperUrl` need `distributionSha256Sum` / `wrapperSha256Sum` (`integrity.wrapper-unverified`) |
-| registry pin | every repository, plugin repository, mirror, and wrapper URL must be https; a project `settings.xml` mirror of `*` or `external:*` pins the registry |
-| manager pin | the wrapper's `distributionUrl` pins the Maven version |
+| registry pin | every repository, plugin repository, and mirror URL must be https; a project `settings.xml` mirror of `*` or `external:*` pins the registry |
+| manager pin | the wrapper's `distributionUrl` pins the Maven version (`pm.unpinned`); each wrapper URL needs its `distributionSha256Sum` / `wrapperSha256Sum` (`pm.wrapper-unverified`, info, high under strict) and https (`pm.wrapper-insecure`, high) |
 | versions | ranges, `LATEST`, and `RELEASE` are `version.range`; `-SNAPSHOT` dependencies of a release are `version.snapshot`; plugins without a version are `version.plugin-unpinned` (skipped when the POM has an external `<parent>`, which pkguard cannot see) |
 
 For Gradle, from the settings and build scripts (Groovy or Kotlin DSL), `gradle/libs.versions.toml`, and the wrapper:
 
 | Family | Settings |
 |---|---|
-| lockfile | `gradle.lockfile` or `gradle/verification-metadata.xml` must be present; no dynamic versions (`1.+`, `latest.release`, ranges, `-SNAPSHOT`) |
-| integrity | `gradle/verification-metadata.xml` present, `verify-metadata` not false, `verify-signatures` true |
-| version pin | `gradle-wrapper.properties` present, with `distributionSha256Sum` and an https `distributionUrl` |
-| registry | `repositoriesMode` set to `FAIL_ON_PROJECT_REPOS`; repositories over https, no `allowInsecureProtocol`, no `jcenter()` |
+| lockfile | `gradle.lockfile` or `gradle/verification-metadata.xml` must be present (`lockfile.missing`) |
+| versions | `1.+`, `latest.release`, and ranges are `version.range` (moderate, info once locked); `-SNAPSHOT` dependencies are `version.snapshot` (moderate: locking does not pin a snapshot) |
+| integrity | `gradle/verification-metadata.xml` present (`integrity.verification-missing`), `verify-metadata` not false and `verify-signatures` true (`integrity.verification-relaxed`) |
+| manager pin | `gradle-wrapper.properties` present (`pm.unpinned`), with `distributionSha256Sum` (`pm.wrapper-unverified`) and an https `distributionUrl` (`pm.wrapper-insecure`) |
+| registry | `repositoriesMode` set to `FAIL_ON_PROJECT_REPOS` and repositories over https with no `allowInsecureProtocol` (`registry.unpinned`); no `jcenter()` (`registry.deprecated`) |
 | source | no `mavenLocal()` |
 
 A Gradle build with neither lockfile nor verification metadata is not audited, because osv-scanner has nothing to read; `lockfile.missing` reports the gap.

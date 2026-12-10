@@ -82,10 +82,11 @@ pub mod codes {
     /// Frozen semantic contract shared with the TS version.
     ///
     /// Advisory findings additionally use their upstream advisory id as the
-    /// code. Codes may be
-    /// added (Maven added `integrity.wrapper-unverified` and the `version.*`
-    /// family); an existing code is never renamed or removed.
-    pub const STATIC_FINDING_CODES: [&str; 48] = [
+    /// code. Codes may be added (the JVM and Swift managers added the
+    /// `version.*` family, `pm.wrapper-*`, `integrity.verification-*`,
+    /// `registry.deprecated`, `source.branch-ref`, `source.unversioned` and
+    /// `lockfile.out-of-sync`); an existing code is never renamed or removed.
+    pub const STATIC_FINDING_CODES: [&str; 52] = [
         "advisory.unknown",
         "agentic.cache-disabled",
         "audit.blocking-disabled",
@@ -95,7 +96,8 @@ pub mod codes {
         "integrity.checksum-relaxed",
         "integrity.hardened-mode",
         "integrity.strict-ssl",
-        "integrity.wrapper-unverified",
+        "integrity.verification-missing",
+        "integrity.verification-relaxed",
         "layout.pnp",
         "layout.shamefully-hoist",
         "lockfile.leftover",
@@ -114,9 +116,12 @@ pub mod codes {
         "pm.multiple-python",
         "pm.unpinned",
         "pm.unsupported",
+        "pm.wrapper-insecure",
+        "pm.wrapper-unverified",
         "provenance.ignore-after",
         "provenance.no-downgrade",
         "python.not-uv",
+        "registry.deprecated",
         "registry.mismatch",
         "registry.unpinned",
         "scripts.allowlist-advisory",
@@ -173,7 +178,8 @@ mod tests {
             "integrity.checksum-relaxed",
             "integrity.hardened-mode",
             "integrity.strict-ssl",
-            "integrity.wrapper-unverified",
+            "integrity.verification-missing",
+            "integrity.verification-relaxed",
             "layout.pnp",
             "layout.shamefully-hoist",
             "lockfile.leftover",
@@ -192,9 +198,12 @@ mod tests {
             "pm.multiple-python",
             "pm.unpinned",
             "pm.unsupported",
+            "pm.wrapper-insecure",
+            "pm.wrapper-unverified",
             "provenance.ignore-after",
             "provenance.no-downgrade",
             "python.not-uv",
+            "registry.deprecated",
             "registry.mismatch",
             "registry.unpinned",
             "scripts.allowlist-advisory",

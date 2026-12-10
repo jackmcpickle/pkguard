@@ -163,7 +163,7 @@ fn an_unlocked_groovy_build_reports_settings_and_is_not_audited() {
     let text = json.to_string();
     for code in [
         "lockfile.missing",
-        "lockfile.dynamic-version",
+        "version.range",
         "integrity.verification-missing",
         "pm.wrapper-insecure",
         "pm.wrapper-unverified",

@@ -88,45 +88,6 @@ pub fn maven_checksums(project: &MavenProject, config_path: &Path, preset: Prese
     )]
 }
 
-/// `integrity.wrapper-unverified`: the Maven wrapper's download is unchecked.
-///
-/// The wrapper downloads Maven (and, for the jar-based wrapper, itself) and
-/// runs it. Without the published
-/// SHA-256 beside each URL, that download is trusted unverified.
-///
-/// Not fixable: the right hash comes from the download, which pkguard never
-/// fetches.
-#[must_use]
-pub fn maven_wrapper(project: &MavenProject, properties_path: &Path) -> Vec<Finding> {
-    let Some(wrapper) = &project.wrapper else {
-        return Vec::new();
-    };
-    let missing: Vec<&str> = [
-        ("distributionUrl", "distributionSha256Sum"),
-        ("wrapperUrl", "wrapperSha256Sum"),
-    ]
-    .iter()
-    .filter(|(url, sum)| {
-        wrapper.get(*url).is_some_and(|u| !u.is_empty())
-            && wrapper.get(*sum).is_none_or(String::is_empty)
-    })
-    .map(|(_, sum)| *sum)
-    .collect();
-    if missing.is_empty() {
-        return Vec::new();
-    }
-    vec![setting_finding(
-        "integrity.wrapper-unverified",
-        format!(
-            "maven-wrapper.properties must set {}",
-            missing.join(" and ")
-        ),
-        Severity::Moderate,
-        properties_path,
-        Manager::Maven,
-    )]
-}
-
 pub fn yarn_checks(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();
     if let Some(behavior) = yaml::get(yarnrc, "checksumBehavior").and_then(yaml::as_str) {
