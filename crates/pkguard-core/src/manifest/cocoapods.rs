@@ -238,6 +238,34 @@ end
         assert!(!podfile.pods[0].follows_branch());
     }
 
+    #[test]
+    fn keyword_prefixes_and_option_lookalikes_are_not_misread() {
+        let podfile = parse_podfile(
+            "podspec :path => 'Local.podspec'\n\
+             source_files = 'http://not-a-source.example'\n\
+             pods_project = nil\n\
+             pod('Paren', :git => 'https://github.com/org/p.git', :tag => '1.0')\n\
+             pod 'Lookalike', :git_branch => 'x', :tagged => 'y'\n\
+             pod 'Spaced',  :git  =>  'https://github.com/org/s.git'\n",
+        );
+        assert!(podfile.sources.is_empty(), "{:?}", podfile.sources);
+        let names: Vec<&str> = podfile.pods.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Paren", "Lookalike", "Spaced"]);
+
+        let paren = &podfile.pods[0];
+        assert!(paren.tag);
+        assert!(!paren.follows_branch());
+
+        let lookalike = &podfile.pods[1];
+        assert_eq!(lookalike.git, None);
+        assert!(!lookalike.tag);
+        assert!(!lookalike.follows_branch());
+
+        let spaced = &podfile.pods[2];
+        assert_eq!(spaced.git.as_deref(), Some("https://github.com/org/s.git"));
+        assert!(spaced.follows_branch());
+    }
+
     const PODFILE_LOCK: &str = r#"PODS:
   - Alamofire (5.8.1)
   - Firebase/Analytics (10.20.0):
