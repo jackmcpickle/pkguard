@@ -1098,6 +1098,168 @@ pub fn gradle_settings(
     findings
 }
 
+/// Plaintext URLs across several lists, each reported once.
+fn plaintext_urls<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = Vec::new();
+    for url in urls {
+        if crate::manifest::is_plaintext_url(url) && !seen.iter().any(|s: &String| s == url) {
+            seen.push(url.to_string());
+        }
+    }
+    seen
+}
+
+/// The `SwiftPM` settings audit, over `Package.swift` (or, for an Xcode project
+/// without one, `project.pbxproj`) and `Package.resolved`.
+///
+/// Both manifests are code, so nothing here is fixable.
+pub fn swiftpm_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    use crate::manifest::swiftpm::{self, Requirement};
+    let manifest_path = config_path_for(project_root, manager);
+    let lockfile_path = lockfile_path_for(project_root, manager);
+    let deps = swiftpm::read_dependencies(&manifest_path);
+    let pins = std::fs::read_to_string(&lockfile_path)
+        .ok()
+        .and_then(|raw| swiftpm::parse_package_resolved(&raw))
+        .unwrap_or_default();
+
+    // SwiftPM writes no Package.resolved when nothing remote is declared — a
+    // package with only local `path:` dependencies (typical of the feature
+    // packages inside a modular app) has nothing to lock. A manifest this
+    // parser could not read is given the benefit of the doubt only when it
+    // also has no lockfile.
+    let has_remote_deps = deps.iter().any(|d| d.requirement != Requirement::Local);
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile && has_remote_deps,
+        manager.lockfile_path.as_deref().is_some_and(Path::is_file),
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    let branch_deps: Vec<String> = deps
+        .iter()
+        .filter(|d| d.requirement == Requirement::Branch)
+        .map(|d| d.name.clone())
+        .collect();
+    findings.extend(source::branch_ref(
+        &branch_deps,
+        settings.preset,
+        &manifest_path,
+        Manager::SwiftPm,
+    ));
+    let unversioned: Vec<String> = pins
+        .iter()
+        .filter(|p| p.version.is_none())
+        .map(|p| p.identity.clone())
+        .collect();
+    findings.extend(source::unversioned(
+        &unversioned,
+        settings.preset,
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    let declared = plaintext_urls(deps.iter().filter_map(|d| d.url.as_deref()));
+    findings.extend(registry::plaintext_sources(
+        &declared,
+        &manifest_path,
+        Manager::SwiftPm,
+    ));
+    // Transitive dependencies only show up in the lockfile.
+    let resolved: Vec<String> = plaintext_urls(pins.iter().map(|p| p.location.as_str()))
+        .into_iter()
+        .filter(|url| !declared.contains(url))
+        .collect();
+    findings.extend(registry::plaintext_sources(
+        &resolved,
+        &lockfile_path,
+        Manager::SwiftPm,
+    ));
+    findings
+}
+
+/// The `CocoaPods` settings audit, over `Podfile` and `Podfile.lock`.
+///
+/// A Podfile is Ruby, so nothing here is fixable.
+pub fn cocoapods_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    use crate::manifest::cocoapods;
+    let podfile_path = config_path_for(project_root, manager);
+    let lockfile_path = lockfile_path_for(project_root, manager);
+    let lockfile_present = manager.lockfile_path.as_deref().is_some_and(Path::is_file);
+    let podfile = std::fs::read_to_string(&podfile_path).map_or_else(
+        |_| cocoapods::Podfile::default(),
+        |raw| cocoapods::parse_podfile(&raw),
+    );
+
+    let mut findings = Vec::new();
+    findings.extend(lockfile::check(
+        settings.require_lockfile,
+        lockfile_present,
+        &lockfile_path,
+        Manager::Cocoapods,
+    ));
+    if lockfile_present {
+        if let Some(lock) = std::fs::read_to_string(&lockfile_path)
+            .ok()
+            .and_then(|raw| cocoapods::parse_podfile_lock(&raw))
+        {
+            let mut missing: Vec<String> = Vec::new();
+            for pod in &podfile.pods {
+                if !lock.dependencies.contains(&pod.name) && !missing.contains(&pod.name) {
+                    missing.push(pod.name.clone());
+                }
+            }
+            findings.extend(lockfile::out_of_sync(
+                &missing,
+                &lockfile_path,
+                Manager::Cocoapods,
+            ));
+        }
+    }
+    let branch_pods: Vec<String> = podfile
+        .pods
+        .iter()
+        .filter(|pod| pod.follows_branch())
+        .map(|pod| pod.name.clone())
+        .collect();
+    findings.extend(source::branch_ref(
+        &branch_pods,
+        settings.preset,
+        &podfile_path,
+        Manager::Cocoapods,
+    ));
+    if podfile.sources.is_empty() {
+        findings.push(setting_finding(
+            "registry.unpinned",
+            "Podfile must name its spec repos with source lines",
+            pin_severity(settings.preset),
+            &podfile_path,
+            Manager::Cocoapods,
+        ));
+    }
+    let insecure = plaintext_urls(
+        podfile
+            .sources
+            .iter()
+            .map(String::as_str)
+            .chain(podfile.pods.iter().filter_map(|pod| pod.git.as_deref()))
+            .chain(podfile.pods.iter().filter_map(|pod| pod.podspec.as_deref())),
+    );
+    findings.extend(registry::plaintext_sources(
+        &insecure,
+        &podfile_path,
+        Manager::Cocoapods,
+    ));
+    findings
+}
+
 #[cfg(test)]
 mod composer_security_tests {
     use super::*;

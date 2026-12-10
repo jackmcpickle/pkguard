@@ -35,7 +35,7 @@ export const FAQ_ITEMS: readonly FaqItem[] = [
   },
   {
     question: "Which package managers does it support?",
-    answer: `npm, pnpm, yarn, bun, uv, cargo, composer, bundler, maven, and gradle get full settings checks and an advisory audit. poetry, pip, and pipenv are detected but not yet fully checked.`,
+    answer: `npm, pnpm, yarn, bun, uv, cargo, composer, and bundler get full settings checks and a native audit. maven, gradle, and swiftpm get full settings checks and an audit through osv-scanner; cocoapods gets settings checks only. poetry, pip, and pipenv are detected but not yet fully checked.`,
   },
   {
     question: "How do I use it in CI?",

@@ -40,6 +40,7 @@ fn invalid(message: &str) -> serde_json::Error {
 const fn ecosystem(manager: Manager) -> Option<&'static str> {
     match manager {
         Manager::Gradle | Manager::Maven => Some("Maven"),
+        Manager::SwiftPm => Some("SwiftURL"),
         _ => None,
     }
 }
@@ -57,6 +58,7 @@ fn owns_source(manager: Manager, path: &str) -> bool {
         // gradle.lockfile, buildscript-gradle.lockfile, settings-gradle.lockfile
         Manager::Gradle => file.ends_with("gradle.lockfile") || file == "verification-metadata.xml",
         Manager::Maven => file == "pom.xml",
+        Manager::SwiftPm => file == "Package.resolved",
         _ => true,
     }
 }
@@ -884,6 +886,179 @@ mod tests {
             assert_eq!(compare_versions("2.0", "2.0.0"), Ordering::Equal);
             assert_eq!(compare_versions("1.0-beta", "1.0"), Ordering::Less);
             assert_eq!(compare_versions("1.0", "1.0"), Ordering::Equal);
+        }
+    }
+
+    mod swift {
+        use super::super::*;
+
+        /// The shape of `osv-scanner scan source --format json --lockfile
+        /// Package.resolved` (v2): a GHSA record and its CVE twin, grouped, for
+        /// one package; a second package with a GHSA-only record and no
+        /// `groups`; and an unrated record that only has a group score.
+        const OSV_SWIFT: &str = r#"{
+      "results": [
+        {
+          "source": {"path": "/work/App/Package.resolved", "type": "lockfile"},
+          "packages": [
+            {
+              "package": {"name": "github.com/apple/swift-nio-http2", "version": "1.19.1", "ecosystem": "SwiftURL"},
+              "vulnerabilities": [
+                {
+                  "modified": "2024-03-01T00:00:00Z",
+                  "published": "2022-02-10T00:00:00Z",
+                  "schema_version": "1.6.0",
+                  "id": "GHSA-w3f6-pc54-gfw7",
+                  "aliases": ["CVE-2022-24666"],
+                  "summary": "Denial of service via HTTP/2 HEADERS frames padding in swift-nio-http2",
+                  "details": "A program using swift-nio-http2 is vulnerable to a denial of service attack...",
+                  "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}],
+                  "affected": [
+                    {
+                      "package": {"ecosystem": "SwiftURL", "name": "github.com/apple/swift-nio-http2", "purl": "pkg:swift/github.com/apple/swift-nio-http2"},
+                      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.19.2"}]}]
+                    }
+                  ],
+                  "references": [{"type": "ADVISORY", "url": "https://github.com/apple/swift-nio-http2/security/advisories/GHSA-w3f6-pc54-gfw7"}],
+                  "database_specific": {"cwe_ids": ["CWE-400"], "github_reviewed": true, "severity": "HIGH"}
+                },
+                {
+                  "id": "CVE-2022-24666",
+                  "aliases": ["GHSA-w3f6-pc54-gfw7"],
+                  "details": "A program using swift-nio-http2 is vulnerable to a denial of service attack...",
+                  "affected": [
+                    {
+                      "package": {"ecosystem": "SwiftURL", "name": "github.com/apple/swift-nio-http2"},
+                      "ranges": [
+                        {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.19.2"}]},
+                        {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.20.0"}]}
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "groups": [
+                {"ids": ["CVE-2022-24666", "GHSA-w3f6-pc54-gfw7"], "aliases": ["CVE-2022-24666", "GHSA-w3f6-pc54-gfw7"], "max_severity": "7.5"}
+              ]
+            },
+            {
+              "package": {"name": "github.com/vapor/vapor", "version": "4.40.0", "ecosystem": "SwiftURL"},
+              "vulnerabilities": [
+                {
+                  "id": "GHSA-hj4h-h8vp-6v9v",
+                  "aliases": ["CVE-2021-21328"],
+                  "summary": "Vapor's 'shouldClose' can cause a denial of service",
+                  "affected": [{"package": {"ecosystem": "SwiftURL", "name": "github.com/vapor/vapor"},
+                                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.40.1"}]}]}],
+                  "database_specific": {"severity": "MODERATE"}
+                },
+                {
+                  "id": "CVE-2021-21328",
+                  "aliases": ["GHSA-hj4h-h8vp-6v9v"]
+                },
+                {
+                  "id": "CVE-2024-0001",
+                  "affected": []
+                }
+              ],
+              "groups": [
+                {"ids": ["CVE-2024-0001"], "max_severity": "9.1"}
+              ]
+            }
+          ]
+        }
+      ]
+    }"#;
+
+        fn parse(stdout: &str) -> Vec<Finding> {
+            parse_osv_scanner(stdout, "/work/App/Package.resolved", Manager::SwiftPm).unwrap()
+        }
+
+        #[test]
+        fn grouped_twins_are_one_finding_coded_by_ghsa() {
+            let findings = parse(OSV_SWIFT);
+            let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+            assert_eq!(
+                codes,
+                vec![
+                    "GHSA-w3f6-pc54-gfw7",
+                    // vapor's GHSA and CVE records were not grouped by the scanner,
+                    // so the alias walk folds them together.
+                    "GHSA-hj4h-h8vp-6v9v",
+                    "CVE-2024-0001",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_finding_carries_package_version_severity_and_fix() {
+            let findings = parse(OSV_SWIFT);
+            let nio = &findings[0];
+            assert_eq!(nio.kind, FindingKind::Advisory);
+            assert_eq!(nio.manager, Some(Manager::SwiftPm));
+            assert_eq!(
+                nio.package.as_deref(),
+                Some("github.com/apple/swift-nio-http2")
+            );
+            assert_eq!(nio.current_version.as_deref(), Some("1.19.1"));
+            assert_eq!(nio.severity, Severity::High);
+            // Lowest fixed event above the installed version, across both twins.
+            assert_eq!(nio.fix_version.as_deref(), Some("1.19.2"));
+            assert!(nio.fixable);
+            assert_eq!(nio.path, "/work/App/Package.resolved");
+            assert!(nio.message.starts_with("Denial of service"));
+            assert_eq!(
+                nio.detail.as_deref(),
+                Some("aliases CVE-2022-24666 · https://osv.dev/vulnerability/GHSA-w3f6-pc54-gfw7")
+            );
+        }
+
+        #[test]
+        fn an_unrated_record_takes_the_group_score() {
+            let findings = parse(OSV_SWIFT);
+            assert_eq!(findings[1].severity, Severity::Moderate);
+            let unrated = &findings[2];
+            assert_eq!(unrated.severity, Severity::Critical);
+            assert_eq!(unrated.message, "github.com/vapor/vapor critical advisory");
+            assert_eq!(unrated.fix_version, None);
+            assert!(!unrated.fixable);
+        }
+
+        #[test]
+        fn a_clean_scan_is_no_findings_not_an_error() {
+            assert_eq!(parse(r#"{"results": []}"#), Vec::<Finding>::new());
+            assert_eq!(parse(r#"{"results": null}"#), Vec::<Finding>::new());
+            assert!(parse_osv_scanner("{}", "/p", Manager::SwiftPm).is_err());
+            assert!(parse_osv_scanner("Scanning dir .", "/p", Manager::SwiftPm).is_err());
+        }
+
+        #[test]
+        fn the_same_vulnerability_from_two_sources_is_reported_once() {
+            let doubled = format!(
+                r#"{{"results": [{0}, {0}]}}"#,
+                r#"{"source": {"path": "/p/Package.resolved"}, "packages": [{
+                "package": {"name": "github.com/a/b", "version": "1.0.0"},
+                "vulnerabilities": [{"id": "GHSA-aaaa-bbbb-cccc", "summary": "s",
+                                     "database_specific": {"severity": "LOW"}}]}]}"#
+            );
+            let findings = parse(&doubled);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].severity, Severity::Low);
+        }
+
+        #[test]
+        fn versions_compare_numerically() {
+            assert_eq!(compare_versions("1.10.0", "1.9.0"), Ordering::Greater);
+            assert_eq!(compare_versions("v2.0", "2.0.0"), Ordering::Equal);
+            assert_eq!(compare_versions("1.19.1", "1.19.2"), Ordering::Less);
+        }
+
+        #[test]
+        fn swift_packages_from_other_ecosystems_are_dropped() {
+            let stdout = r#"{"results": [{"source": {"path": "/p/Package.resolved"}, "packages": [{
+            "package": {"name": "left-pad", "version": "1.0.0", "ecosystem": "npm"},
+            "vulnerabilities": [{"id": "GHSA-aaaa-bbbb-cccc"}]}]}]}"#;
+            assert_eq!(parse(stdout), Vec::<Finding>::new());
         }
     }
 }

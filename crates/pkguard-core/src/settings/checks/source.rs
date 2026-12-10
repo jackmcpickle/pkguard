@@ -5,6 +5,7 @@ use crate::fix::{ConfigEdit, ConfigValue};
 use crate::format::yaml::{self, Yaml};
 use crate::manager::{Manager, PackageManagerPin};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 const NON_REGISTRY_KEYS: [&str; 4] = ["allow-git", "allow-remote", "allow-file", "allow-directory"];
@@ -194,6 +195,123 @@ mod gradle_tests {
                 Preset::Strict,
             ),
             Vec::<Finding>::new()
+        );
+    }
+}
+
+/// Names for a message: the first few, then a count of the rest, so one
+/// finding stays one line however many dependencies it covers.
+fn name_list(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut out = names
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        let _ = write!(out, " and {} more", names.len() - SHOWN);
+    }
+    out
+}
+
+/// `source.branch-ref`: the manifest declares dependencies that follow a git
+/// branch. Whatever lands on that branch arrives at the next resolve, with no
+/// release, version, or advisory to gate it.
+///
+/// Unfixable: the manifests that can say this (`Package.swift`, an Xcode
+/// project, a `Podfile`) are code, and choosing a version is a human call.
+#[must_use]
+pub fn branch_ref(
+    names: &[String],
+    preset: crate::policy::Preset,
+    manifest_path: &Path,
+    manager: Manager,
+) -> Vec<Finding> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let severity = if preset == crate::policy::Preset::Strict {
+        Severity::High
+    } else {
+        Severity::Moderate
+    };
+    vec![setting_finding(
+        "source.branch-ref",
+        format!(
+            "{} dependencies must pin a version, tag, or commit, not follow a branch: {}",
+            manager.name(),
+            name_list(names)
+        ),
+        severity,
+        manifest_path,
+        manager,
+    )]
+}
+
+/// `source.unversioned`: lockfile pins with no released version.
+///
+/// They are locked to a branch head or a bare commit. The lock still pins
+/// them, but advisory databases match on versions, so no audit can ever
+/// report against them.
+#[must_use]
+pub fn unversioned(
+    names: &[String],
+    preset: crate::policy::Preset,
+    lockfile_path: &Path,
+    manager: Manager,
+) -> Vec<Finding> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    vec![setting_finding(
+        "source.unversioned",
+        format!(
+            "{} pins without a released version cannot be matched against advisories: {}",
+            manager.name(),
+            name_list(names)
+        ),
+        super::default_reliance_severity(preset),
+        lockfile_path,
+        manager,
+    )]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Preset;
+
+    fn names(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("dep{i}")).collect()
+    }
+
+    #[test]
+    fn branch_ref_is_moderate_and_high_under_strict() {
+        let path = Path::new("/p/Package.swift");
+        assert_eq!(
+            branch_ref(&[], Preset::Strict, path, Manager::SwiftPm),
+            Vec::<Finding>::new()
+        );
+        let standard = branch_ref(&names(1), Preset::Standard, path, Manager::SwiftPm);
+        assert_eq!(standard[0].code, "source.branch-ref");
+        assert_eq!(standard[0].severity, Severity::Moderate);
+        assert!(!standard[0].fixable);
+        let strict = branch_ref(&names(1), Preset::Strict, path, Manager::SwiftPm);
+        assert_eq!(strict[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn long_name_lists_are_truncated() {
+        let path = Path::new("/p/Package.resolved");
+        let found = unversioned(&names(7), Preset::Standard, path, Manager::SwiftPm);
+        assert_eq!(found[0].severity, Severity::Info);
+        assert!(
+            found[0]
+                .message
+                .ends_with("dep1, dep2, dep3, dep4, dep5 and 2 more"),
+            "{}",
+            found[0].message
         );
     }
 }

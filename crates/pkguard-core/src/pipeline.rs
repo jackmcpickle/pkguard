@@ -325,14 +325,19 @@ async fn run_advisories(
         if manager.role != Role::Primary || !manager.manager.ported() {
             continue;
         }
+        // A manager with no audit tool (CocoaPods) has nothing to run, and
+        // must not be reported as missing a binary that does not exist.
+        let Some(binary) = manager.manager.binary() else {
+            continue;
+        };
         // Nothing for the audit to read: the run stays "not audited" and the
-        // settings audit's `lockfile.missing` says why.
+        // settings audit's `lockfile.missing` says why. A missing scanner is
+        // not worth mentioning either.
         if manager.manager.audit_requires_lockfile()
             && !manager.lockfile_path.as_deref().is_some_and(Path::is_file)
         {
             continue;
         }
-        let binary = manager.manager.binary().unwrap_or_default();
         if !runner.which(binary) {
             let finding = missing_binary_finding(&project.root, manager.manager, binary);
             findings.push(finding.clone());
@@ -983,6 +988,98 @@ mod tests {
             findings.contains(&"RUSTSEC-2024-0001".to_string()),
             "findings: {findings:?}"
         );
+        assert_eq!(summary(&events).exit, ExitCode::PolicyFailure);
+    }
+
+    fn project_findings(events: &[AuditEvent]) -> Vec<Finding> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AuditEvent::ProjectFinished { findings, .. } => Some(findings.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_cocoapods_app_has_no_audit_and_no_missing_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(
+            dir.join("Podfile"),
+            "source 'https://cdn.cocoapods.org/'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.8'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Podfile.lock"),
+            "PODS:\n  - Alamofire (5.8.1)\n\nDEPENDENCIES:\n  - Alamofire (~> 5.8)\n\nCOCOAPODS: 1.15.2\n",
+        )
+        .unwrap();
+        let runner = CannedRunner::new();
+        let events = run_scan(tmp.path(), runner).await;
+        assert_eq!(project_findings(&events), Vec::<Finding>::new());
+        let s = summary(&events);
+        assert_eq!(s.exit, ExitCode::Clean);
+    }
+
+    #[tokio::test]
+    async fn a_local_only_swift_package_is_not_missing_a_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(
+            dir.join("Package.swift"),
+            "let package = Package(name: \"Core\", targets: [.target(name: \"Core\")])\n",
+        )
+        .unwrap();
+        let events = run_scan(tmp.path(), CannedRunner::new()).await;
+        assert_eq!(project_findings(&events), Vec::<Finding>::new());
+        assert_eq!(summary(&events).exit, ExitCode::Clean);
+    }
+
+    #[tokio::test]
+    async fn an_xcode_swiftpm_app_is_audited_with_osv_scanner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let proj = dir.join("App.xcodeproj");
+        let resolved_dir = proj.join("project.xcworkspace/xcshareddata/swiftpm");
+        fs::create_dir_all(&resolved_dir).unwrap();
+        fs::write(
+            proj.join("project.pbxproj"),
+            "isa = XCRemoteSwiftPackageReference;\nrepositoryURL = \"https://github.com/apple/swift-nio.git\";\nrequirement = {\nkind = upToNextMajorVersion;\nminimumVersion = 2.0.0;\n};\n",
+        )
+        .unwrap();
+        let resolved = resolved_dir.join("Package.resolved");
+        fs::write(
+            &resolved,
+            r#"{"pins":[{"identity":"swift-nio","kind":"remoteSourceControl","location":"https://github.com/apple/swift-nio.git","state":{"revision":"a","version":"2.40.0"}}],"version":2}"#,
+        )
+        .unwrap();
+        let lockfile = resolved.to_string_lossy().into_owned();
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "--lockfile",
+                &lockfile,
+            ],
+            CommandOutput {
+                code: 1,
+                stdout: r#"{"results":[{"source":{"path":"/app/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved","type":"lockfile"},"packages":[{"package":{"name":"github.com/apple/swift-nio","version":"2.40.0","ecosystem":"SwiftURL"},"vulnerabilities":[{"id":"GHSA-7fj7-39wj-c64f","summary":"CRLF injection","database_specific":{"severity":"HIGH"}}]}]}]}"#.into(),
+                stderr: String::new(),
+            },
+        );
+        let events = run_scan(tmp.path(), runner).await;
+        let findings = project_findings(&events);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code, "GHSA-7fj7-39wj-c64f");
+        assert_eq!(findings[0].path, lockfile);
         assert_eq!(summary(&events).exit, ExitCode::PolicyFailure);
     }
 

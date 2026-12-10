@@ -10,7 +10,7 @@ See `AGENTS.md` for the rules that constrain changes (frozen finding codes, the
 ## Core
 
 **Manager** — a package manager pkguard knows about (npm, pnpm, yarn, bun, uv,
-cargo, composer, bundler, maven, gradle, and the legacy Python three). The exhaustive
+cargo, composer, bundler, maven, gradle, swiftpm, cocoapods, and the legacy Python three). The exhaustive
 `Manager` enum in `manager.rs` is the single registry: config file, config
 format, lockfile names, audit command, and write target all hang off it. A
 capability never goes in a side table.

@@ -85,7 +85,7 @@ pub mod codes {
     /// code. Codes may be
     /// added (Maven added `integrity.wrapper-unverified` and the `version.*`
     /// family); an existing code is never renamed or removed.
-    pub const STATIC_FINDING_CODES: [&str; 45] = [
+    pub const STATIC_FINDING_CODES: [&str; 48] = [
         "advisory.unknown",
         "agentic.cache-disabled",
         "audit.blocking-disabled",
@@ -100,6 +100,7 @@ pub mod codes {
         "layout.shamefully-hoist",
         "lockfile.leftover",
         "lockfile.missing",
+        "lockfile.out-of-sync",
         "lockfile.run-verify",
         "lockfile.trust-bypass",
         "min-age.disabled",
@@ -126,8 +127,10 @@ pub mod codes {
         "scripts.pin-missing",
         "scripts.unrestricted",
         "source-fallback.enabled",
+        "source.branch-ref",
         "source.git-unrestricted",
         "source.non-registry",
+        "source.unversioned",
         "version.plugin-unpinned",
         "version.range",
         "version.snapshot",
@@ -175,6 +178,7 @@ mod tests {
             "layout.shamefully-hoist",
             "lockfile.leftover",
             "lockfile.missing",
+            "lockfile.out-of-sync",
             "lockfile.run-verify",
             "lockfile.trust-bypass",
             "min-age.disabled",
@@ -201,8 +205,10 @@ mod tests {
             "scripts.pin-missing",
             "scripts.unrestricted",
             "source-fallback.enabled",
+            "source.branch-ref",
             "source.git-unrestricted",
             "source.non-registry",
+            "source.unversioned",
             "version.plugin-unpinned",
             "version.range",
             "version.snapshot",

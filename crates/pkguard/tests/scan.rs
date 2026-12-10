@@ -514,3 +514,119 @@ fn scan_fix_adds_strict_checksums_to_maven_config() {
     // pom.xml is never rewritten.
     assert_eq!(fs::read(dir.join("pom.xml")).unwrap(), pom_before);
 }
+
+/// Installs a fake `osv-scanner` that records its argv and prints `json`.
+fn fake_osv_scanner(root: &Path, json: &str) -> std::path::PathBuf {
+    let bin = root.join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("osv-scanner");
+    let log = root.join("osv-argv.log");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncat <<'EOF'\n{json}\nEOF\nexit 1\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+const OSV_SWIFT_NIO: &str = r#"{"results":[{"source":{"path":"/x/Package.resolved","type":"lockfile"},"packages":[{"package":{"name":"github.com/apple/swift-nio","version":"2.40.0","ecosystem":"SwiftURL"},"vulnerabilities":[{"id":"GHSA-7fj7-39wj-c64f","aliases":["CVE-2022-3215"],"summary":"SwiftNIO vulnerable to CRLF injection in HTTP headers","affected":[{"package":{"ecosystem":"SwiftURL","name":"github.com/apple/swift-nio"},"ranges":[{"type":"SEMVER","events":[{"introduced":"2.40.0"},{"fixed":"2.42.0"}]}]}],"database_specific":{"severity":"MODERATE"}},{"id":"CVE-2022-3215","aliases":["GHSA-7fj7-39wj-c64f"]}],"groups":[{"ids":["CVE-2022-3215","GHSA-7fj7-39wj-c64f"],"max_severity":"5.3"}]}]}]}"#;
+
+#[test]
+fn scan_audits_an_xcode_app_and_a_package_with_osv_scanner_and_checks_pods() {
+    let tmp = tempfile::tempdir().unwrap();
+    // An Xcode app using SwiftPM through the project, plus CocoaPods.
+    let app = tmp.path().join("ios-app");
+    fs::create_dir_all(app.join(".git")).unwrap();
+    let resolved_dir = app.join("App.xcworkspace/xcshareddata/swiftpm");
+    fs::create_dir_all(&resolved_dir).unwrap();
+    fs::create_dir_all(app.join("App.xcodeproj")).unwrap();
+    fs::write(
+        app.join("App.xcodeproj/project.pbxproj"),
+        "isa = XCRemoteSwiftPackageReference;\nrepositoryURL = \"https://github.com/apple/swift-nio.git\";\nrequirement = {\nkind = upToNextMajorVersion;\nminimumVersion = 2.40.0;\n};\n",
+    )
+    .unwrap();
+    fs::write(
+        resolved_dir.join("Package.resolved"),
+        r#"{"originHash":"x","pins":[{"identity":"swift-nio","kind":"remoteSourceControl","location":"https://github.com/apple/swift-nio.git","state":{"revision":"a","version":"2.40.0"}}],"version":3}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("Podfile"),
+        "target 'App' do\n  pod 'Edge', :git => 'https://github.com/o/edge.git'\nend\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("Pods/Edge")).unwrap();
+    fs::write(app.join("Pods/Edge/Package.swift"), "").unwrap();
+
+    // A Swift package with a branch dependency and no Package.resolved.
+    let pkg = tmp.path().join("kit");
+    fs::create_dir_all(pkg.join(".git")).unwrap();
+    fs::write(
+        pkg.join("Package.swift"),
+        "let package = Package(name: \"Kit\", dependencies: [\n  .package(url: \"https://github.com/o/dep.git\", branch: \"main\"),\n])\n",
+    )
+    .unwrap();
+
+    let bin = fake_osv_scanner(tmp.path(), OSV_SWIFT_NIO);
+    let assert = scan_cmd(tmp.path(), &bin)
+        .arg("--format")
+        .arg("json")
+        .assert()
+        // swift-nio is moderate; source.branch-ref is moderate; the Podfile's
+        // missing lock is high and fails the standard gate.
+        .code(1);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_of(&assert)).expect("valid JSON");
+    let projects = parsed["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{parsed}");
+    let codes_for = |suffix: &str| -> Vec<(String, String)> {
+        let project = projects
+            .iter()
+            .find(|p| p["root"].as_str().unwrap().ends_with(suffix))
+            .unwrap_or_else(|| panic!("no project {suffix}: {parsed}"));
+        let mut codes: Vec<(String, String)> = project["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["manager"].as_str().unwrap_or("").to_string(),
+                    f["code"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        codes.sort();
+        codes
+    };
+    let pair = |m: &str, c: &str| (m.to_string(), c.to_string());
+    assert_eq!(
+        codes_for("ios-app"),
+        vec![
+            pair("cocoapods", "lockfile.missing"),
+            pair("cocoapods", "registry.unpinned"),
+            pair("cocoapods", "source.branch-ref"),
+            pair("swiftpm", "GHSA-7fj7-39wj-c64f"),
+        ]
+    );
+    assert_eq!(
+        codes_for("kit"),
+        vec![
+            pair("swiftpm", "lockfile.missing"),
+            pair("swiftpm", "source.branch-ref"),
+        ]
+    );
+    // The package with no lockfile was never handed to osv-scanner; the app
+    // was, by its embedded lockfile path.
+    // (`--version` is the run-wide version probe every audit binary gets.)
+    let log = fs::read_to_string(tmp.path().join("osv-argv.log")).unwrap();
+    let scans: Vec<&str> = log.lines().filter(|l| *l != "--version").collect();
+    assert_eq!(scans.len(), 1, "{log}");
+    assert!(
+        scans[0].starts_with("scan source --format json --lockfile ")
+            && scans[0].ends_with("App.xcworkspace/xcshareddata/swiftpm/Package.resolved"),
+        "{log}"
+    );
+}
