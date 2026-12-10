@@ -10,6 +10,7 @@ pub mod provenance;
 pub mod registry;
 pub mod scripts;
 pub mod source;
+pub mod version;
 
 use crate::clock::Clock;
 use crate::config::ResolvedSettings;
@@ -18,6 +19,7 @@ use crate::findings::{Finding, FindingKind, Severity};
 use crate::fix::{ConfigEdit, ConfigFormat, SettingsFix};
 use crate::format::{bundle_config, npmrc, yaml};
 use crate::manager::{Manager, PackageManagerPin};
+use crate::maven::{self, MavenProject};
 use crate::policy::Preset;
 use crate::settings::ProjectFacts;
 use std::collections::BTreeMap;
@@ -882,6 +884,101 @@ pub fn bundler_settings(
         Manager::Bundler,
     ));
     findings.extend(min_age::bundler_check(settings, cooldown, &config_path));
+    findings
+}
+
+/// Plaintext repository URLs, one finding per file that declares any. Maven
+/// 3.8.1+ blocks external `http://` repositories by default, but only through
+/// a mirror in the global settings that a user or CI image can replace.
+fn maven_http_repositories(
+    project: &MavenProject,
+    wrapper_path: &Path,
+    preset: crate::policy::Preset,
+) -> Vec<Finding> {
+    let poms = project.reactor.iter().map(|pom| {
+        let urls: Vec<String> = pom.repositories.iter().map(|r| r.url.clone()).collect();
+        (pom.path.clone(), urls)
+    });
+    let settings = project.settings.as_ref().map(|settings| {
+        let urls: Vec<String> = settings
+            .mirrors
+            .iter()
+            .map(|m| m.url.clone())
+            .chain(settings.repositories.iter().map(|r| r.url.clone()))
+            .collect();
+        (settings.path.clone(), urls)
+    });
+    let wrapper = project.wrapper.as_ref().map(|wrapper| {
+        let urls: Vec<String> = ["distributionUrl", "wrapperUrl"]
+            .iter()
+            .filter_map(|key| wrapper.get(*key).cloned())
+            .collect();
+        (wrapper_path.to_path_buf(), urls)
+    });
+    poms.chain(settings)
+        .chain(wrapper)
+        .filter_map(|(path, urls)| {
+            let url = urls
+                .iter()
+                .find(|u| u.trim().to_ascii_lowercase().starts_with("http://"))?;
+            Some(advice_finding(
+                "registry.unpinned",
+                format!(
+                    "Maven repositories must use https ({})",
+                    maven::redact_url(url.trim())
+                ),
+                pin_severity(preset),
+                &path,
+                Manager::Maven,
+            ))
+        })
+        .collect()
+}
+
+/// The Maven settings audit: the reactor's POMs, `.mvn/maven.config`, the
+/// wrapper's properties, and a project-local `settings.xml`.
+///
+/// Maven has no lockfile and no install scripts or release-age setting, so
+/// those families do not apply. Only `.mvn/maven.config` is ever written.
+#[must_use]
+pub fn maven_settings(
+    project_root: &Path,
+    manager: &DetectedManager,
+    settings: &ResolvedSettings,
+) -> Vec<Finding> {
+    let project = MavenProject::read(project_root);
+    let preset = settings.preset;
+    let config_path = Manager::Maven
+        .write_target(project_root)
+        .map_or_else(|| project_root.join(maven::MAVEN_CONFIG), |(path, _)| path);
+    let pom_path = config_path_for(project_root, manager);
+    let wrapper_path = project_root.join(maven::WRAPPER_PROPERTIES);
+
+    let mut findings = Vec::new();
+    findings.extend(integrity::maven_checksums(&project, &config_path, preset));
+    findings.extend(integrity::maven_wrapper(&project, &wrapper_path));
+    findings.extend(pm_pin::maven_check(
+        settings.require_pm_pin,
+        project.wrapper.as_ref(),
+        preset,
+        &wrapper_path,
+    ));
+    findings.extend(maven_http_repositories(&project, &wrapper_path, preset));
+    // One repository manager in front of everything: a mirror that catches
+    // `*` in the project's own settings.xml.
+    let mirror = project
+        .settings
+        .as_ref()
+        .and_then(|s| s.mirrors.iter().find(|m| m.catches_all()));
+    findings.extend(registry::check(
+        mirror.map(|m| m.url.as_str()),
+        settings,
+        "Maven downloads must go through one repository: add a settings.xml mirror with mirrorOf \"*\" and pass it with -s in .mvn/maven.config",
+        project.settings.as_ref().map_or(&pom_path, |s| &s.path),
+        Manager::Maven,
+        None,
+    ));
+    findings.extend(version::maven_checks(&project));
     findings
 }
 

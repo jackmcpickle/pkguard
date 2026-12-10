@@ -74,6 +74,34 @@ pub fn check(
     }]
 }
 
+/// `pm.unpinned` for Maven.
+///
+/// Maven has no `packageManager` field; the Maven
+/// wrapper's `distributionUrl` is what pins the Maven version a project
+/// builds with. Not fixable: generating the wrapper is `mvn wrapper:wrapper`,
+/// which pkguard never runs.
+#[must_use]
+pub fn maven_check(
+    required: bool,
+    wrapper: Option<&std::collections::BTreeMap<String, String>>,
+    preset: Preset,
+    properties_path: &Path,
+) -> Vec<Finding> {
+    let pinned = wrapper
+        .and_then(|w| w.get("distributionUrl"))
+        .is_some_and(|url| !url.trim().is_empty());
+    if !required || pinned {
+        return Vec::new();
+    }
+    vec![setting_finding(
+        "pm.unpinned",
+        "Maven version must be pinned with the Maven wrapper (distributionUrl in .mvn/wrapper/maven-wrapper.properties)",
+        pin_severity(preset),
+        properties_path,
+        Manager::Maven,
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

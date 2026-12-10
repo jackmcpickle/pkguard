@@ -58,7 +58,7 @@ const flagged = MANAGER_DOCS.filter((manager) => manager.kind === "python-legacy
                                     : manager.auditArgv.join(" ")}
                             </td>
                             <td class="px-6 py-4 font-mono text-body-mid">
-                                {manager.lockfileNames.join(", ")}
+                                {manager.lockfileNames.join(", ") || "none"}
                             </td>
                             <td class="px-6 py-4 font-mono text-body-mid">
                                 {manager.configNames.join(", ") || "none"}

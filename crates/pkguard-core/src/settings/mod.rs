@@ -51,6 +51,7 @@ pub fn audit_manager_settings(
             Manager::Cargo => checks::cargo_settings(project_root, manager, settings),
             Manager::Composer => checks::composer_settings(project_root, manager, settings),
             Manager::Bundler => checks::bundler_settings(project_root, manager, settings),
+            Manager::Maven => checks::maven_settings(project_root, manager, settings),
             Manager::Poetry | Manager::Pip | Manager::Pipenv => {
                 vec![checks::python_not_uv(project_root, manager.manager)]
             }
@@ -789,6 +790,190 @@ registry: https://registry.npmjs.org/
         }
     }
 
+    const MAVEN_POM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example</groupId>
+  <artifactId>app</artifactId>
+  <version>1.0.0-SNAPSHOT</version>
+  <dependencies>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.13</version></dependency>
+  </dependencies>
+</project>
+"#;
+
+    fn maven_fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("pom.xml"), MAVEN_POM).unwrap();
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn maven_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Maven,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: Some(root.join("pom.xml")),
+        }
+    }
+
+    fn make_maven_compliant(fx: &Fixture) {
+        fs::create_dir_all(fx.root.join(".mvn/wrapper")).unwrap();
+        fs::write(
+            fx.root.join(".mvn/maven.config"),
+            "--strict-checksums\n--settings\n${maven.multiModuleProjectDirectory}/.mvn/settings.xml\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "wrapperVersion=3.3.2\ndistributionType=only-script\ndistributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\ndistributionSha256Sum=7a9cdf674fc1703d6382f5f330b3d110ea1b512b51f1652846d9e4e8a588d766\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join(".mvn/settings.xml"),
+            "<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf><url>https://nexus.example.com/repository/maven-public/</url></mirror></mirrors></settings>",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bare_maven_repo_under_standard_preset_flags_the_baseline_set() {
+        let fx = maven_fixture();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "integrity.checksum-relaxed",
+                "pm.unpinned",
+                "registry.unpinned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        // Maven's own default is `warn`: below the standard gate, but reported.
+        assert_eq!(
+            by_code("integrity.checksum-relaxed").severity,
+            Severity::Moderate
+        );
+        assert!(by_code("integrity.checksum-relaxed").fixable);
+        assert_eq!(by_code("pm.unpinned").severity, Severity::Info);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
+        // No lockfile format exists, so the lockfile family stays silent.
+        assert!(!codes(&findings).contains(&"lockfile.missing"));
+    }
+
+    #[test]
+    fn compliant_maven_repo_is_clean() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        assert_eq!(
+            audit_named(&fx, &maven_manager(&fx.root), "maven"),
+            Vec::<Finding>::new()
+        );
+        // A policy registry the mirror does not match is a mismatch.
+        let mismatch = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"standard\"\n[policy]\nregistry = \"https://artifactory.example.com/maven\"",
+        );
+        assert_eq!(codes(&mismatch), vec!["registry.mismatch"]);
+        assert_eq!(
+            mismatch[0].path,
+            fx.root.join(".mvn/settings.xml").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn maven_relaxed_checksums_and_insecure_repositories_are_high() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join("pom.xml"),
+            MAVEN_POM.replace(
+                "<dependencies>",
+                "<repositories><repository><id>legacy</id><url>http://user:pw@repo.example.com/maven</url>\
+                 <releases><checksumPolicy>ignore</checksumPolicy></releases></repository></repositories>\
+                 <dependencies>",
+            ),
+        )
+        .unwrap();
+        fs::write(fx.root.join(".mvn/maven.config"), "-T4\n").unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        let checksum = findings
+            .iter()
+            .find(|f| f.code == "integrity.checksum-relaxed")
+            .unwrap();
+        assert_eq!(checksum.severity, Severity::High);
+        assert!(checksum.message.contains("legacy"));
+        let http = findings
+            .iter()
+            .find(|f| f.code == "registry.unpinned" && f.message.contains("https"))
+            .unwrap();
+        assert_eq!(http.path, fx.root.join("pom.xml").to_string_lossy());
+        assert!(!http.message.contains("pw"), "{}", http.message);
+        assert!(http.message.contains("http://repo.example.com/maven"));
+
+        // --lax-checksums is relaxed whatever the repositories say; the fix
+        // drops it and adds the strict flag.
+        fs::write(fx.root.join(".mvn/maven.config"), "--lax-checksums\n-T4\n").unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        let fix = findings
+            .iter()
+            .find(|f| f.code == "integrity.checksum-relaxed")
+            .and_then(|f| f.fix.clone())
+            .unwrap();
+        assert_eq!(fix.file, fx.root.join(".mvn/maven.config"));
+        assert_eq!(fix.format, ConfigFormat::MavenConfig);
+        assert_eq!(
+            fix.edits,
+            vec![
+                ConfigEdit::unset("--lax-checksums"),
+                ConfigEdit::set("--strict-checksums", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn maven_wrapper_without_a_checksum_is_unverified() {
+        let fx = maven_fixture();
+        make_maven_compliant(&fx);
+        fs::write(
+            fx.root.join(".mvn/wrapper/maven-wrapper.properties"),
+            "distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip\nwrapperUrl=https://repo.maven.apache.org/maven2/org/apache/maven/wrapper/maven-wrapper/3.3.2/maven-wrapper-3.3.2.jar\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &maven_manager(&fx.root), "maven");
+        assert_eq!(codes(&findings), vec!["integrity.wrapper-unverified"]);
+        assert_eq!(findings[0].severity, Severity::Moderate);
+        assert!(!findings[0].fixable);
+        assert_eq!(
+            findings[0].message,
+            "maven-wrapper.properties must set distributionSha256Sum and wrapperSha256Sum"
+        );
+    }
+
+    #[test]
+    fn strict_preset_raises_maven_pins_and_checksums_to_high() {
+        let fx = maven_fixture();
+        let findings = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"strict\"",
+        );
+        for finding in &findings {
+            assert_eq!(finding.severity, Severity::High, "{}", finding.code);
+        }
+        let relaxed = audit_preset(
+            &fx,
+            &maven_manager(&fx.root),
+            "maven",
+            "preset = \"relaxed\"",
+        );
+        assert!(!codes(&relaxed).contains(&"pm.unpinned"));
+    }
+
     fn poetry_fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -1137,6 +1322,22 @@ registry: https://registry.npmjs.org/
         }
     }
 
+    /// The Maven baseline, then a release POM with a version range so the
+    /// `version.*` findings are swept too.
+    fn maven_findings_for_sweep() -> Vec<Finding> {
+        let maven = maven_fixture();
+        let mut all = audit_named(&maven, &maven_manager(&maven.root), "maven");
+        fs::write(
+            maven.root.join("pom.xml"),
+            MAVEN_POM
+                .replace("1.0.0-SNAPSHOT", "1.0.0")
+                .replace("2.0.13", "[2.0,)"),
+        )
+        .unwrap();
+        all.extend(audit_named(&maven, &maven_manager(&maven.root), "maven"));
+        all
+    }
+
     fn collect_settings_findings() -> Vec<Finding> {
         let mut all = Vec::new();
 
@@ -1234,6 +1435,8 @@ registry: https://registry.npmjs.org/
             "bundler",
         ));
 
+        all.extend(maven_findings_for_sweep());
+
         let poetry = poetry_fixture();
         all.extend(audit_named(
             &poetry,
@@ -1314,6 +1517,9 @@ registry: https://registry.npmjs.org/
 
         let bundler = bundler_fixture();
         assert_manager_fixes("bundler", &bundler, &bundler_manager(&bundler.root));
+
+        let maven = maven_fixture();
+        assert_manager_fixes("maven", &maven, &maven_manager(&maven.root));
     }
 
     #[test]

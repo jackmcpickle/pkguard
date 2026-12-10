@@ -82,6 +82,8 @@ pub enum ConfigFormat {
     Toml,
     Json,
     BundleConfig,
+    /// `.mvn/maven.config`: one Maven CLI argument per line.
+    MavenConfig,
 }
 
 /// Everything `--fix` needs to repair one finding.

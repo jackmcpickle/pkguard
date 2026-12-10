@@ -443,6 +443,10 @@ fn current_display(format: ConfigFormat, raw: &str, key: &str) -> String {
             .get(key)
             .cloned()
             .unwrap_or_else(|| UNSET.to_string()),
+        ConfigFormat::MavenConfig => format::maven_config::parse(raw)
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| UNSET.to_string()),
         ConfigFormat::Yaml | ConfigFormat::Toml | ConfigFormat::Json => {
             walk_dotted(&parse_structured(format, raw), key)
         }
@@ -462,7 +466,9 @@ fn parse_structured(format: ConfigFormat, raw: &str) -> serde_json::Value {
             .ok()
             .and_then(|value| serde_json::to_value(value).ok())
             .unwrap_or(serde_json::json!({})),
-        ConfigFormat::Npmrc | ConfigFormat::BundleConfig => serde_json::json!({}),
+        ConfigFormat::Npmrc | ConfigFormat::BundleConfig | ConfigFormat::MavenConfig => {
+            serde_json::json!({})
+        }
     }
 }
 

@@ -318,6 +318,30 @@
       ],
       "writeConfigName": ".bundle/config",
       "ported": true
+    },
+    {
+      "name": "maven",
+      "kind": "config",
+      "binary": "osv-scanner",
+      "auditArgv": [
+        "osv-scanner",
+        "scan",
+        "source",
+        "--format",
+        "json",
+        "-L",
+        "pom.xml"
+      ],
+      "lockfileNames": [],
+      "configNames": [
+        "pom.xml",
+        ".mvn/maven.config",
+        ".mvn/wrapper/maven-wrapper.properties",
+        "settings.xml",
+        ".mvn/settings.xml"
+      ],
+      "writeConfigName": ".mvn/maven.config",
+      "ported": true
     }
   ],
   "presetDefaults": {

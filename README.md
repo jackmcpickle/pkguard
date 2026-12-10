@@ -31,11 +31,11 @@ flowchart TD
   preflight -->|found| live
 ```
 
-Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, and composer roots; Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
+Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, and maven roots (a Maven reactor's modules belong to the root `pom.xml`); Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
 
 A missing binary does not skip settings. You still get the file findings plus a `pm.missing-binary` warning. Only that manager's live audit command is skipped.
 
-**Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, and **bundler**. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
+**Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, **bundler**, and **maven**. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
 
 ## Install
 
@@ -89,6 +89,7 @@ Advisory results are cached by lockfile digest in the platform cache dir (overri
 | cargo | `.cargo/config.toml` |
 | composer | `composer.json` |
 | bundler | `.bundle/config` |
+| maven | `.mvn/maven.config` |
 
 It will not generate a lockfile, bump package versions, run a package manager, write outside the project root, or write to a dirty git tree without `--force`.
 
@@ -225,13 +226,25 @@ For bundler, from `.bundle/config`:
 | lockfile | `Gemfile.lock` must be present |
 | release-age gate | `BUNDLE_COOLDOWN` in days |
 
+For maven, from the reactor's `pom.xml` files, `.mvn/maven.config`, `.mvn/wrapper/maven-wrapper.properties`, and a `settings.xml` in the project (the one `.mvn/maven.config` names with `-s`, else `settings.xml` or `.mvn/settings.xml`). `~/.m2/settings.xml` is never read, and nothing in `<servers>` is read. Maven has no lockfile, so there is no `lockfile.missing` and the manifest's versions are checked instead:
+
+| Family | Settings |
+|---|---|
+| integrity | `--strict-checksums` in `.mvn/maven.config` (Maven's default only warns); `--lax-checksums` or a repository `checksumPolicy` other than `fail` is high |
+| integrity | wrapper `distributionUrl` / `wrapperUrl` need `distributionSha256Sum` / `wrapperSha256Sum` (`integrity.wrapper-unverified`) |
+| registry pin | every repository, plugin repository, mirror, and wrapper URL must be https; a project `settings.xml` mirror of `*` or `external:*` pins the registry |
+| manager pin | the wrapper's `distributionUrl` pins the Maven version |
+| versions | ranges, `LATEST`, and `RELEASE` are `version.range`; `-SNAPSHOT` dependencies of a release are `version.snapshot`; plugins without a version are `version.plugin-unpinned` (skipped when the POM has an external `<parent>`, which pkguard cannot see) |
+
 Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are unchanged from the previous build, so anything keying off codes keeps working.
 
 ## Advisory audits
 
-When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass.
+When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`, and `osv-scanner scan source --format json -L pom.xml` for maven) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
+
+**Maven advisories come from osv-scanner.** Maven has no audit of its own. osv-scanner resolves transitive dependencies through deps.dev, so the audit needs network access. It groups a GHSA and its CVE twin, and pkguard reports the group once under its GHSA id.
 
 ## Development
 

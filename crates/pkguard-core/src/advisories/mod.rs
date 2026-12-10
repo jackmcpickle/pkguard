@@ -64,6 +64,9 @@ fn parse_output(
             }
             .map_err(|_| AdvisoryError::Incomplete)
         }
+        // Maven has no native audit; osv-scanner reports it.
+        Manager::Maven => parse::osv::parse_osv_scanner(stdout, file_path, manager)
+            .map_err(|_| AdvisoryError::Incomplete),
         Manager::Poetry | Manager::Pip | Manager::Pipenv => Ok(Vec::new()),
         other => {
             let parsed =
@@ -210,6 +213,54 @@ mod tests {
             .unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.findings, out.findings);
+    }
+
+    /// Maven has no lockfile, so there is no digest to key a cache on: the
+    /// audit runs every time and findings point at the project root.
+    #[tokio::test]
+    async fn maven_runs_osv_scanner_against_pom_xml_and_never_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("pom.xml"), "<project/>").unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Maven,
+            role: Role::Primary,
+            lockfile_path: None,
+            config_path: Some(tmp.path().join("pom.xml")),
+        };
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let report = r#"{"results":[{"source":{"path":"pom.xml","type":"lockfile"},"packages":[
+            {"package":{"name":"com.fasterxml.jackson.core:jackson-databind","version":"2.9.8","ecosystem":"Maven"},
+             "vulnerabilities":[{"id":"GHSA-gwp4-hfv6-p7hw","aliases":["CVE-2019-12086"],"summary":"Deserialization","database_specific":{"severity":"HIGH"}},
+                                {"id":"CVE-2019-12086","aliases":["GHSA-gwp4-hfv6-p7hw"]}],
+             "groups":[{"ids":["CVE-2019-12086","GHSA-gwp4-hfv6-p7hw"],"aliases":["CVE-2019-12086","GHSA-gwp4-hfv6-p7hw"],"max_severity":"7.5"}]}]}]}"#;
+        let runner = CannedRunner::new().with(
+            &[
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "-L",
+                "pom.xml",
+            ],
+            CommandOutput {
+                code: 1,
+                stdout: report.into(),
+                stderr: String::new(),
+            },
+        );
+        let opts = AdvisoryOptions::default();
+        let out = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts)
+            .await
+            .unwrap();
+        assert!(!out.from_cache);
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].code, "GHSA-gwp4-hfv6-p7hw");
+        assert_eq!(out.findings[0].path, tmp.path().to_string_lossy());
+        let again = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts)
+            .await
+            .unwrap();
+        assert!(!again.from_cache);
     }
 
     #[tokio::test]
@@ -366,6 +417,22 @@ mod dispatch_tests {
             let findings = parse_output(manager, NPM_SHAPED, "/p/package-lock.json").unwrap();
             assert!(findings.iter().any(|f| f.code == "GHSA-aaaa-bbbb-cccc"));
         }
+    }
+
+    #[test]
+    fn maven_reaches_the_osv_parser() {
+        let stdout = r#"{"results":[{"source":{"path":"/p/pom.xml","type":"lockfile"},
+          "packages":[{"package":{"name":"g:a","version":"1.0","ecosystem":"Maven"},
+          "vulnerabilities":[{"id":"GHSA-aaaa-bbbb-cccc","summary":"bad","database_specific":{"severity":"HIGH"}}],
+          "groups":[{"ids":["GHSA-aaaa-bbbb-cccc"],"aliases":["GHSA-aaaa-bbbb-cccc"],"max_severity":""}]}]}]}"#;
+        let findings = parse_output(Manager::Maven, stdout, "/p").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "GHSA-aaaa-bbbb-cccc");
+        assert_eq!(findings[0].severity, crate::findings::Severity::High);
+        assert!(matches!(
+            parse_output(Manager::Maven, "not json", "/p"),
+            Err(AdvisoryError::Incomplete)
+        ));
     }
 
     #[test]

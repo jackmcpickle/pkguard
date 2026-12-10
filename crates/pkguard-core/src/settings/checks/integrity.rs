@@ -1,9 +1,130 @@
-use super::{fix_for, fixable_finding};
+use super::{fix_for, fixable_finding, setting_finding};
 use crate::findings::{Finding, Severity};
 use crate::fix::ConfigEdit;
 use crate::format::yaml::{self, Yaml};
 use crate::manager::Manager;
+use crate::maven::MavenProject;
+use crate::policy::Preset;
 use std::path::Path;
+
+const STRICT_CHECKSUMS: [&str; 2] = ["-C", "--strict-checksums"];
+const LAX_CHECKSUMS: [&str; 2] = ["-c", "--lax-checksums"];
+const CHECKSUM_PROPERTY: &str = "aether.checksums.checksumPolicy";
+
+/// Why Maven's checksum policy is not `fail`, or `None` when it is.
+///
+/// A global policy from the command line (`-C`, `-c`, or the resolver
+/// property) overrides every repository's own `<checksumPolicy>`, so it is
+/// consulted first. Without one, a repository explicitly set to `warn` or
+/// `ignore` is the most specific answer; failing that, Maven's default for
+/// every repository, Central included, is `warn`.
+fn maven_checksum_gap(project: &MavenProject) -> Option<(String, Severity)> {
+    let property = project.system_property(CHECKSUM_PROPERTY);
+    if project.has_arg(&LAX_CHECKSUMS) || property.is_some_and(|p| p != "fail") {
+        return Some((
+            "Maven checksums are relaxed in .mvn/maven.config; use --strict-checksums".into(),
+            Severity::High,
+        ));
+    }
+    if project.has_arg(&STRICT_CHECKSUMS) || property == Some("fail") {
+        return None;
+    }
+    let settings_repos = project.settings.iter().flat_map(|s| &s.repositories);
+    let relaxed = project
+        .reactor
+        .iter()
+        .flat_map(|pom| &pom.repositories)
+        .chain(settings_repos)
+        .find(|repo| repo.checksum_policies.iter().any(|p| p != "fail"));
+    if let Some(repo) = relaxed {
+        let label = if repo.id.is_empty() {
+            crate::maven::redact_url(&repo.url)
+        } else {
+            repo.id.clone()
+        };
+        return Some((
+            format!(
+                "Maven repository {label} relaxes checksumPolicy; set --strict-checksums in .mvn/maven.config"
+            ),
+            Severity::High,
+        ));
+    }
+    Some((
+        "Maven only warns on checksum mismatches by default; set --strict-checksums in .mvn/maven.config".into(),
+        Severity::Moderate,
+    ))
+}
+
+/// `integrity.checksum-relaxed` for Maven. Fixed by adding
+/// `--strict-checksums` to `.mvn/maven.config` (and dropping any lax flag),
+/// which overrides every repository's own policy.
+#[must_use]
+pub fn maven_checksums(project: &MavenProject, config_path: &Path, preset: Preset) -> Vec<Finding> {
+    let Some((message, severity)) = maven_checksum_gap(project) else {
+        return Vec::new();
+    };
+    let severity = if preset == Preset::Strict {
+        Severity::High
+    } else {
+        severity
+    };
+    let mut edits: Vec<ConfigEdit> = LAX_CHECKSUMS
+        .iter()
+        .filter(|flag| project.has_arg(&[flag]))
+        .map(|flag| ConfigEdit::unset(*flag))
+        .collect();
+    if project.system_property(CHECKSUM_PROPERTY).is_some() {
+        edits.push(ConfigEdit::unset(format!("-D{CHECKSUM_PROPERTY}")));
+    }
+    edits.push(ConfigEdit::set("--strict-checksums", true));
+    vec![fixable_finding(
+        "integrity.checksum-relaxed",
+        message,
+        severity,
+        config_path,
+        Manager::Maven,
+        fix_for(Manager::Maven, config_path, edits),
+    )]
+}
+
+/// `integrity.wrapper-unverified`: the Maven wrapper's download is unchecked.
+///
+/// The wrapper downloads Maven (and, for the jar-based wrapper, itself) and
+/// runs it. Without the published
+/// SHA-256 beside each URL, that download is trusted unverified.
+///
+/// Not fixable: the right hash comes from the download, which pkguard never
+/// fetches.
+#[must_use]
+pub fn maven_wrapper(project: &MavenProject, properties_path: &Path) -> Vec<Finding> {
+    let Some(wrapper) = &project.wrapper else {
+        return Vec::new();
+    };
+    let missing: Vec<&str> = [
+        ("distributionUrl", "distributionSha256Sum"),
+        ("wrapperUrl", "wrapperSha256Sum"),
+    ]
+    .iter()
+    .filter(|(url, sum)| {
+        wrapper.get(*url).is_some_and(|u| !u.is_empty())
+            && wrapper.get(*sum).is_none_or(String::is_empty)
+    })
+    .map(|(_, sum)| *sum)
+    .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    vec![setting_finding(
+        "integrity.wrapper-unverified",
+        format!(
+            "maven-wrapper.properties must set {}",
+            missing.join(" and ")
+        ),
+        Severity::Moderate,
+        properties_path,
+        Manager::Maven,
+    )]
+}
 
 pub fn yarn_checks(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();

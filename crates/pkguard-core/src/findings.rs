@@ -79,9 +79,13 @@ pub struct Finding {
 }
 
 pub mod codes {
-    /// Frozen semantic contract shared with the TS version; advisory findings
-    /// additionally use their upstream advisory id as the code.
-    pub const STATIC_FINDING_CODES: [&str; 41] = [
+    /// Frozen semantic contract shared with the TS version.
+    ///
+    /// Advisory findings additionally use their upstream advisory id as the
+    /// code. Codes may be
+    /// added (Maven added `integrity.wrapper-unverified` and the `version.*`
+    /// family); an existing code is never renamed or removed.
+    pub const STATIC_FINDING_CODES: [&str; 45] = [
         "advisory.unknown",
         "agentic.cache-disabled",
         "audit.blocking-disabled",
@@ -91,6 +95,7 @@ pub mod codes {
         "integrity.checksum-relaxed",
         "integrity.hardened-mode",
         "integrity.strict-ssl",
+        "integrity.wrapper-unverified",
         "layout.pnp",
         "layout.shamefully-hoist",
         "lockfile.leftover",
@@ -123,6 +128,9 @@ pub mod codes {
         "source-fallback.enabled",
         "source.git-unrestricted",
         "source.non-registry",
+        "version.plugin-unpinned",
+        "version.range",
+        "version.snapshot",
     ];
 }
 
@@ -162,6 +170,7 @@ mod tests {
             "integrity.checksum-relaxed",
             "integrity.hardened-mode",
             "integrity.strict-ssl",
+            "integrity.wrapper-unverified",
             "layout.pnp",
             "layout.shamefully-hoist",
             "lockfile.leftover",
@@ -194,6 +203,9 @@ mod tests {
             "source-fallback.enabled",
             "source.git-unrestricted",
             "source.non-registry",
+            "version.plugin-unpinned",
+            "version.range",
+            "version.snapshot",
         ];
         assert_eq!(codes::STATIC_FINDING_CODES, expected);
     }

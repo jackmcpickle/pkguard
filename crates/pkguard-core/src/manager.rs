@@ -21,6 +21,7 @@ pub enum Manager {
     Pip,
     Pipenv,
     Bundler,
+    Maven,
 }
 
 /// Parsed `package.json#packageManager` pin, e.g. `pnpm@9.0.0`. This is the
@@ -108,7 +109,7 @@ impl PackageManagerPin {
 }
 
 impl Manager {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Npm,
         Self::Pnpm,
         Self::Yarn,
@@ -120,6 +121,7 @@ impl Manager {
         Self::Pip,
         Self::Pipenv,
         Self::Bundler,
+        Self::Maven,
     ];
 
     #[must_use]
@@ -136,6 +138,7 @@ impl Manager {
             Self::Pip => "pip",
             Self::Pipenv => "pipenv",
             Self::Bundler => "bundler",
+            Self::Maven => "maven",
         }
     }
 
@@ -150,7 +153,8 @@ impl Manager {
         matches!(self, Self::Poetry | Self::Pip | Self::Pipenv)
     }
 
-    /// Binary checked at preflight; for bundler this is the audit tool itself.
+    /// Binary checked at preflight; for bundler and maven this is the audit
+    /// tool itself (neither manager ships an audit of its own).
     #[must_use]
     pub const fn binary(self) -> Option<&'static str> {
         match self {
@@ -162,6 +166,7 @@ impl Manager {
             Self::Cargo => Some("cargo"),
             Self::Composer => Some("composer"),
             Self::Bundler => Some("bundle-audit"),
+            Self::Maven => Some("osv-scanner"),
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -177,6 +182,19 @@ impl Manager {
             Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
             Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
+            // Maven has no audit command. osv-scanner v2 reads `pom.xml`
+            // directly and resolves the transitive graph itself; `-L` scans
+            // exactly that manifest, where `-r .` would also pick up every
+            // other ecosystem's lockfile and nested project under the root.
+            Self::Maven => Some(vec![
+                "osv-scanner",
+                "scan",
+                "source",
+                "--format",
+                "json",
+                "-L",
+                "pom.xml",
+            ]),
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -192,7 +210,9 @@ impl Manager {
             Self::Cargo => &["Cargo.lock"],
             Self::Composer => &["composer.lock"],
             Self::Bundler => &["Gemfile.lock"],
-            Self::Poetry | Self::Pip | Self::Pipenv => &[],
+            // Maven resolves from pom.xml on every build; it has no lockfile
+            // format, so the lockfile family does not apply to it.
+            Self::Maven | Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
     }
 
@@ -207,6 +227,13 @@ impl Manager {
             Self::Cargo => &[".cargo/config.toml", ".cargo/config"],
             Self::Composer => &["composer.json"],
             Self::Bundler => &[".bundle/config"],
+            Self::Maven => &[
+                "pom.xml",
+                ".mvn/maven.config",
+                ".mvn/wrapper/maven-wrapper.properties",
+                "settings.xml",
+                ".mvn/settings.xml",
+            ],
             Self::Poetry | Self::Pip | Self::Pipenv => &[],
         }
     }
@@ -242,6 +269,7 @@ impl Manager {
                 | Self::Cargo
                 | Self::Composer
                 | Self::Bundler
+                | Self::Maven
         )
     }
 
@@ -256,6 +284,9 @@ impl Manager {
             Self::Bun | Self::Uv | Self::Cargo => Some(ConfigFormat::Toml),
             Self::Composer => Some(ConfigFormat::Json),
             Self::Bundler => Some(ConfigFormat::BundleConfig),
+            // pom.xml is too structured to rewrite safely; `.mvn/maven.config`
+            // is one CLI argument per line and is the only file `--fix` touches.
+            Self::Maven => Some(ConfigFormat::MavenConfig),
             Self::Poetry | Self::Pip | Self::Pipenv => None,
         }
     }
@@ -301,6 +332,7 @@ impl Manager {
             Self::Cargo => Some(".cargo/config.toml"),
             Self::Composer => Some("composer.json"),
             Self::Bundler => Some(".bundle/config"),
+            Self::Maven => Some(".mvn/maven.config"),
             // uv's write target depends on which config exists; see write_target
             Self::Uv => None,
             Self::Poetry | Self::Pip | Self::Pipenv => None,
@@ -369,7 +401,7 @@ mod tests {
         for m in Manager::ALL {
             assert_eq!(Manager::from_name(m.name()), Some(m));
         }
-        assert_eq!(Manager::from_name("maven"), None);
+        assert_eq!(Manager::from_name("ant"), None);
     }
 
     #[test]
@@ -410,11 +442,17 @@ mod tests {
         }
     }
 
+    /// Managers with a lockfile format must be able to name it and report it
+    /// missing. Maven is the one writable manager with no lockfile format at
+    /// all, so `lockfile.missing` can never fire for it rather than firing
+    /// with an invented filename.
     #[test]
     fn every_writable_manager_has_a_default_config_and_lockfile() {
+        assert_eq!(Manager::Maven.lockfile_names(), &[] as &[&str]);
+        assert_eq!(Manager::Maven.lockfile_required_message(), None);
         for m in Manager::ALL
             .into_iter()
-            .filter(|m| m.config_format().is_some())
+            .filter(|m| m.config_format().is_some() && *m != Manager::Maven)
         {
             assert!(
                 m.default_lockfile_path(std::path::Path::new("/p"))
@@ -487,6 +525,18 @@ mod tests {
             (
                 Manager::Composer,
                 vec!["composer", "audit", "--format", "json", "--locked"],
+            ),
+            (
+                Manager::Maven,
+                vec![
+                    "osv-scanner",
+                    "scan",
+                    "source",
+                    "--format",
+                    "json",
+                    "-L",
+                    "pom.xml",
+                ],
             ),
         ];
         for (m, argv) in expect {

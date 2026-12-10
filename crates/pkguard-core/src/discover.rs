@@ -50,7 +50,7 @@ const NESTED_CONFIGS: [&str; 8] = [
     "composer.json",
 ];
 
-const NESTED_PM_MARKER_FILES: [&str; 9] = [
+const NESTED_PM_MARKER_FILES: [&str; 10] = [
     "Cargo.lock",
     "Cargo.toml",
     "Gemfile",
@@ -60,9 +60,10 @@ const NESTED_PM_MARKER_FILES: [&str; 9] = [
     "composer.json",
     "composer.lock",
     "poetry.lock",
+    "pom.xml",
 ];
 
-const ROOT_PM_FILES: [&str; 20] = [
+const ROOT_PM_FILES: [&str; 21] = [
     "package.json",
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -83,6 +84,7 @@ const ROOT_PM_FILES: [&str; 20] = [
     "Gemfile.lock",
     "composer.json",
     "composer.lock",
+    "pom.xml",
 ];
 
 fn dir_names(dir: &Path) -> BTreeSet<String> {
@@ -200,14 +202,24 @@ fn find_repo_trees(root: &Path) -> Vec<(PathBuf, bool)> {
     trees
 }
 
-fn walk_pm_roots(
-    dir: &Path,
-    repo: &Path,
-    is_repo_root: bool,
-    ignore: &mut IncrementalIgnore,
-    roots: &mut Vec<PathBuf>,
-) {
-    let names = dir_names(dir);
+/// Where the walk is: the repo it is in, and every Maven reactor module seen
+/// so far. A module's `pom.xml` belongs to the reactor root that lists it, so
+/// it never makes the module a project on its own.
+struct Walk<'a> {
+    repo: &'a Path,
+    ignore: IncrementalIgnore,
+    maven_modules: BTreeSet<PathBuf>,
+}
+
+fn walk_pm_roots(dir: &Path, is_repo_root: bool, walk: &mut Walk<'_>, roots: &mut Vec<PathBuf>) {
+    let mut names = dir_names(dir);
+    if names.contains("pom.xml") {
+        if walk.maven_modules.contains(dir) {
+            names.remove("pom.xml");
+        } else {
+            walk.maven_modules.extend(crate::maven::module_dirs(dir));
+        }
+    }
     if is_repo_root {
         if has_root_pm_markers(dir, &names) {
             roots.push(dir.to_path_buf());
@@ -215,15 +227,15 @@ fn walk_pm_roots(
     } else if has_nested_config(dir, &names) {
         roots.push(dir.to_path_buf());
     }
-    for name in names {
+    for name in dir_names(dir) {
         let child = dir.join(&name);
-        if skip_dir(repo, &child, &name, ignore) {
+        if skip_dir(walk.repo, &child, &name, &mut walk.ignore) {
             continue;
         }
-        if child.is_symlink() || !child.is_dir() || (has_git(&child) && child != repo) {
+        if child.is_symlink() || !child.is_dir() || (has_git(&child) && child != walk.repo) {
             continue;
         }
-        walk_pm_roots(&child, repo, false, ignore, roots);
+        walk_pm_roots(&child, false, walk, roots);
     }
 }
 
@@ -550,7 +562,20 @@ fn detect_cargo(
     })
 }
 
-fn detect_managers(dir: &Path) -> Vec<DetectedManager> {
+/// A directory with a `pom.xml` that no reactor above it lists as a module.
+fn detect_maven(dir: &Path, names: &BTreeSet<String>, is_module: bool) -> Option<DetectedManager> {
+    if is_module || !names.contains("pom.xml") {
+        return None;
+    }
+    Some(DetectedManager {
+        manager: Manager::Maven,
+        role: Role::Primary,
+        lockfile_path: None,
+        config_path: Some(dir.join("pom.xml")),
+    })
+}
+
+fn detect_managers(dir: &Path, is_maven_module: bool) -> Vec<DetectedManager> {
     let names = dir_names(dir);
     let pin = PackageManagerPin::from_manifest(dir);
     let js_primary = pick_js_primary(&names, pin.as_ref());
@@ -593,18 +618,26 @@ fn detect_managers(dir: &Path) -> Vec<DetectedManager> {
     if let Some(detected) = detect_cargo(dir, &names, js_primary) {
         managers.push(detected);
     }
+    if let Some(detected) = detect_maven(dir, &names, is_maven_module) {
+        managers.push(detected);
+    }
     managers
 }
 
 /// Walks `root`, streaming each discovered project into `sink` as it is found.
 pub fn discover_projects(root: &Path, sink: &mut dyn FnMut(Project)) {
     for (tree, is_git) in find_repo_trees(root) {
-        let mut ignore = ignore_matcher(&tree);
+        let mut walk = Walk {
+            repo: &tree,
+            ignore: ignore_matcher(&tree),
+            maven_modules: BTreeSet::new(),
+        };
         let mut roots = Vec::new();
-        walk_pm_roots(&tree, &tree, true, &mut ignore, &mut roots);
+        walk_pm_roots(&tree, true, &mut walk, &mut roots);
         for pm_root in roots {
+            let is_maven_module = walk.maven_modules.contains(&pm_root);
             sink(Project {
-                managers: detect_managers(&pm_root),
+                managers: detect_managers(&pm_root, is_maven_module),
                 git_root: is_git.then(|| tree.clone()),
                 root: pm_root,
             });
@@ -1168,6 +1201,78 @@ mod tests {
         assert_eq!(projects[0].managers[0].manager, Manager::Composer);
         assert_eq!(projects[1].managers[0].manager, Manager::Composer);
         assert_eq!(projects[1].managers[0].role, Role::Primary);
+    }
+
+    const REACTOR_POM: &str = "<project><modelVersion>4.0.0</modelVersion>\
+        <groupId>org.example</groupId><artifactId>root</artifactId><version>1.0.0</version>\
+        <packaging>pom</packaging><modules><module>core</module><module>web</module></modules></project>";
+
+    #[test]
+    fn a_pom_xml_is_maven_primary_with_no_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pom.xml", "<project/>");
+
+        let projects = discover(tmp.path());
+        assert_eq!(roles(&projects), vec![(Manager::Maven, Role::Primary)]);
+        let m = &projects[0].managers[0];
+        assert_eq!(m.lockfile_path, None);
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("pom.xml").as_path())
+        );
+    }
+
+    #[test]
+    fn maven_reactor_modules_belong_to_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pom.xml", REACTOR_POM);
+        write(
+            tmp.path(),
+            "core/pom.xml",
+            "<project><modules><module>inner</module></modules></project>",
+        );
+        write(tmp.path(), "core/inner/pom.xml", "<project/>");
+        write(tmp.path(), "web/pom.xml", "<project/>");
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn a_maven_module_with_another_manager_is_still_a_project_but_not_maven() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pom.xml", REACTOR_POM);
+        write(tmp.path(), "core/pom.xml", "<project/>");
+        write(tmp.path(), "web/pom.xml", "<project/>");
+        write(tmp.path(), "web/Cargo.toml", "[package]\nname = \"web\"\n");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![tmp.path().to_path_buf(), tmp.path().join("web")]
+        );
+        assert_eq!(roles(&projects[1..]), vec![(Manager::Cargo, Role::Primary)]);
+    }
+
+    #[test]
+    fn a_pom_no_reactor_lists_is_its_own_maven_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "package.json", "{}");
+        write(tmp.path(), "package-lock.json", "{}");
+        write(tmp.path(), "services/billing/pom.xml", "<project/>");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![
+                tmp.path().to_path_buf(),
+                tmp.path().join("services/billing")
+            ]
+        );
+        assert_eq!(projects[1].managers[0].manager, Manager::Maven);
     }
 
     #[test]

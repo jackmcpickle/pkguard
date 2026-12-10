@@ -1,6 +1,7 @@
 pub mod bun;
 pub mod generic;
 pub mod npm;
+pub mod osv;
 
 use crate::findings::Severity;
 use serde_json::Value;

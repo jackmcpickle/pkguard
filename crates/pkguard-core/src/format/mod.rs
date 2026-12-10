@@ -1,5 +1,6 @@
 pub mod bundle_config;
 pub mod json;
+pub mod maven_config;
 pub mod npmrc;
 pub mod toml;
 pub mod yaml;
@@ -16,7 +17,7 @@ pub enum EditError {
 
 /// Apply `edits` to `raw` in `format`, returning the new file body.
 ///
-/// The flat formats (npmrc, bundle-config) rewrite line by line so comments,
+/// The flat formats (npmrc, bundle-config, maven-config) rewrite line by line so comments,
 /// blank lines, and key order survive. The structured ones parse and
 /// re-serialize; TOML keeps its comments via `toml_edit`, YAML does not.
 ///
@@ -28,6 +29,7 @@ pub fn edit(format: ConfigFormat, raw: &str, edits: &[ConfigEdit]) -> Result<Str
     match format {
         ConfigFormat::Npmrc => Ok(npmrc::edit(raw, edits)),
         ConfigFormat::BundleConfig => Ok(bundle_config::edit(raw, edits)),
+        ConfigFormat::MavenConfig => Ok(maven_config::edit(raw, edits)),
         ConfigFormat::Yaml => yaml::edit(raw, edits),
         ConfigFormat::Toml => toml::edit(raw, edits),
         ConfigFormat::Json => json::edit(raw, edits),
@@ -38,9 +40,10 @@ pub fn edit(format: ConfigFormat, raw: &str, edits: &[ConfigEdit]) -> Result<Str
 mod tests {
     use super::*;
 
-    const ALL: [ConfigFormat; 5] = [
+    const ALL: [ConfigFormat; 6] = [
         ConfigFormat::Npmrc,
         ConfigFormat::BundleConfig,
+        ConfigFormat::MavenConfig,
         ConfigFormat::Yaml,
         ConfigFormat::Toml,
         ConfigFormat::Json,
