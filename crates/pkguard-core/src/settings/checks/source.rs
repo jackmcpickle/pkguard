@@ -107,6 +107,37 @@ pub fn yarn_git_check(
     )]
 }
 
+/// `mavenLocal()` is a non-registry source.
+///
+/// It resolves from `~/.m2`, a directory anything run on the machine can
+/// publish into, and Gradle's own docs advise against it. High under
+/// `strict`, moderate otherwise, because it is common in builds that only use
+/// it for local development.
+#[must_use]
+pub fn gradle_maven_local(
+    scripts: &[super::GradleScript],
+    preset: crate::policy::Preset,
+) -> Vec<Finding> {
+    let severity = if preset == crate::policy::Preset::Strict {
+        Severity::High
+    } else {
+        Severity::Moderate
+    };
+    scripts
+        .iter()
+        .filter(|script| crate::format::gradle::has_word(&script.code, "mavenLocal"))
+        .map(|script| {
+            setting_finding(
+                "source.non-registry",
+                "gradle repositories must not include mavenLocal()",
+                severity,
+                &script.path,
+                Manager::Gradle,
+            )
+        })
+        .collect()
+}
+
 #[must_use]
 pub fn composer_source_fallback(
     source_fallback: bool,
@@ -123,5 +154,46 @@ pub fn composer_source_fallback(
         )]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod gradle_tests {
+    use super::*;
+    use crate::format::gradle::Script;
+    use crate::policy::Preset;
+
+    fn script(src: &str) -> super::super::GradleScript {
+        super::super::GradleScript::new(
+            std::path::PathBuf::from("/p/build.gradle"),
+            Script::parse(src),
+        )
+    }
+
+    #[test]
+    fn maven_local_is_a_non_registry_source() {
+        let findings = gradle_maven_local(
+            &[script("repositories { mavenLocal()\n mavenCentral() }")],
+            Preset::Standard,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "source.non-registry");
+        assert_eq!(findings[0].severity, Severity::Moderate);
+        assert_eq!(findings[0].path, "/p/build.gradle");
+        let strict = gradle_maven_local(&[script("mavenLocal()")], Preset::Strict);
+        assert_eq!(strict[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn commented_out_maven_local_is_ignored() {
+        assert_eq!(
+            gradle_maven_local(
+                &[script(
+                    "repositories {\n  // mavenLocal()\n  mavenCentral()\n}"
+                )],
+                Preset::Strict,
+            ),
+            Vec::<Finding>::new()
+        );
     }
 }

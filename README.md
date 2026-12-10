@@ -31,11 +31,11 @@ flowchart TD
   preflight -->|found| live
 ```
 
-Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, and maven roots (a Maven reactor's modules belong to the root `pom.xml`); Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
+Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, maven, and Gradle roots (a Maven reactor's modules belong to the root `pom.xml`, and a Gradle build's subprojects belong to its root); Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
 
 A missing binary does not skip settings. You still get the file findings plus a `pm.missing-binary` warning. Only that manager's live audit command is skipped.
 
-**Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, **bundler**, and **maven**. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
+**Port status:** settings checks and advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, **bundler**, **maven**, and **gradle** (maven and gradle advisories via osv-scanner). Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
 
 ## Install
 
@@ -90,6 +90,8 @@ Advisory results are cached by lockfile digest in the platform cache dir (overri
 | composer | `composer.json` |
 | bundler | `.bundle/config` |
 | maven | `.mvn/maven.config` |
+
+Gradle findings are never fixable: build scripts are code, so `--fix` does not touch them.
 
 It will not generate a lockfile, bump package versions, run a package manager, write outside the project root, or write to a dirty git tree without `--force`.
 
@@ -235,12 +237,23 @@ For maven, from the reactor's `pom.xml` files, `.mvn/maven.config`, `.mvn/wrappe
 | registry pin | every repository, plugin repository, mirror, and wrapper URL must be https; a project `settings.xml` mirror of `*` or `external:*` pins the registry |
 | manager pin | the wrapper's `distributionUrl` pins the Maven version |
 | versions | ranges, `LATEST`, and `RELEASE` are `version.range`; `-SNAPSHOT` dependencies of a release are `version.snapshot`; plugins without a version are `version.plugin-unpinned` (skipped when the POM has an external `<parent>`, which pkguard cannot see) |
+For Gradle, from the settings and build scripts (Groovy or Kotlin DSL), `gradle/libs.versions.toml`, and the wrapper:
+
+| Family | Settings |
+|---|---|
+| lockfile | `gradle.lockfile` or `gradle/verification-metadata.xml` must be present; no dynamic versions (`1.+`, `latest.release`, ranges, `-SNAPSHOT`) |
+| integrity | `gradle/verification-metadata.xml` present, `verify-metadata` not false, `verify-signatures` true |
+| version pin | `gradle-wrapper.properties` present, with `distributionSha256Sum` and an https `distributionUrl` |
+| registry | `repositoriesMode` set to `FAIL_ON_PROJECT_REPOS`; repositories over https, no `allowInsecureProtocol`, no `jcenter()` |
+| source | no `mavenLocal()` |
+
+A Gradle build with neither lockfile nor verification metadata is not audited, because osv-scanner has nothing to read; `lockfile.missing` reports the gap.
 
 Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are unchanged from the previous build, so anything keying off codes keeps working.
 
 ## Advisory audits
 
-When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`, and `osv-scanner scan source --format json -L pom.xml` for maven) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
+When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`; for managers without one, osv-scanner: `osv-scanner scan source --format json -L pom.xml` for maven and `osv-scanner scan source --format json --recursive .` for Gradle) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
 

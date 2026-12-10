@@ -52,6 +52,7 @@ pub fn audit_manager_settings(
             Manager::Composer => checks::composer_settings(project_root, manager, settings),
             Manager::Bundler => checks::bundler_settings(project_root, manager, settings),
             Manager::Maven => checks::maven_settings(project_root, manager, settings),
+            Manager::Gradle => checks::gradle_settings(project_root, manager, settings),
             Manager::Poetry | Manager::Pip | Manager::Pipenv => {
                 vec![checks::python_not_uv(project_root, manager.manager)]
             }
@@ -972,6 +973,142 @@ registry: https://registry.npmjs.org/
             "preset = \"relaxed\"",
         );
         assert!(!codes(&relaxed).contains(&"pm.unpinned"));
+    }
+
+    fn gradle_fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("settings.gradle"), "rootProject.name = 'x'\n").unwrap();
+        fs::write(
+            root.join("build.gradle"),
+            "repositories { mavenCentral() }\n",
+        )
+        .unwrap();
+        Fixture { _tmp: tmp, root }
+    }
+
+    fn gradle_manager(root: &Path) -> DetectedManager {
+        DetectedManager {
+            manager: Manager::Gradle,
+            role: Role::Primary,
+            lockfile_path: ["gradle.lockfile", "gradle/verification-metadata.xml"]
+                .iter()
+                .map(|name| root.join(name))
+                .find(|path| path.is_file()),
+            config_path: Some(root.join("settings.gradle")),
+        }
+    }
+
+    #[test]
+    fn bare_gradle_repo_under_standard_preset_flags_the_baseline_set() {
+        let fx = gradle_fixture();
+        let findings = audit_named(&fx, &gradle_manager(&fx.root), "gradle");
+        assert_eq!(
+            codes(&findings),
+            vec![
+                "integrity.verification-missing",
+                "lockfile.missing",
+                "pm.unpinned",
+                "registry.unpinned",
+            ]
+        );
+        let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
+        assert_eq!(by_code("lockfile.missing").severity, Severity::High);
+        assert_eq!(by_code("registry.unpinned").severity, Severity::Info);
+        assert!(by_code("registry.unpinned")
+            .path
+            .ends_with("settings.gradle"));
+        assert!(findings.iter().all(|f| !f.fixable && f.fix.is_none()));
+    }
+
+    #[test]
+    fn compliant_gradle_repo_is_clean() {
+        let fx = gradle_fixture();
+        fs::write(
+            fx.root.join("settings.gradle"),
+            "dependencyResolutionManagement {\n  repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS\n  repositories { mavenCentral() }\n}\n",
+        )
+        .unwrap();
+        fs::write(fx.root.join("gradle.lockfile"), "empty=\n").unwrap();
+        fs::create_dir_all(fx.root.join("gradle/wrapper")).unwrap();
+        fs::write(
+            fx.root.join("gradle/verification-metadata.xml"),
+            "<verification-metadata><configuration><verify-metadata>true</verify-metadata><verify-signatures>true</verify-signatures></configuration></verification-metadata>",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionSha256Sum=abc\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14-bin.zip\n",
+        )
+        .unwrap();
+        fs::write(
+            fx.root.join("gradle/libs.versions.toml"),
+            "[libraries]\nguava = \"com.google.guava:guava:33.0.0-jre\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            audit_named(&fx, &gradle_manager(&fx.root), "gradle"),
+            Vec::<Finding>::new()
+        );
+    }
+
+    #[test]
+    fn gradle_findings_point_at_the_file_that_causes_them() {
+        let fx = gradle_fixture();
+        fs::write(fx.root.join("gradle.lockfile"), "empty=\n").unwrap();
+        fs::write(
+            fx.root.join("dependencies.gradle"),
+            "ext.libs = [lib: 'com.acme:lib:1.+']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fx.root.join("app")).unwrap();
+        fs::write(
+            fx.root.join("app/build.gradle.kts"),
+            "repositories { mavenLocal() }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fx.root.join("gradle")).unwrap();
+        fs::write(
+            fx.root.join("gradle/libs.versions.toml"),
+            "[versions]\nspring = \"latest.release\"\n",
+        )
+        .unwrap();
+        let findings = audit_named(&fx, &gradle_manager(&fx.root), "gradle");
+        let paths = |code: &str| {
+            let mut paths: Vec<String> = findings
+                .iter()
+                .filter(|f| f.code == code)
+                .map(|f| f.path.clone())
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(
+            paths("lockfile.dynamic-version"),
+            vec![
+                fx.root
+                    .join("dependencies.gradle")
+                    .to_string_lossy()
+                    .into_owned(),
+                fx.root
+                    .join("gradle/libs.versions.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+        assert_eq!(
+            paths("source.non-registry"),
+            vec![fx
+                .root
+                .join("app/build.gradle.kts")
+                .to_string_lossy()
+                .into_owned()]
+        );
+        // locked, so dynamic versions are advice
+        assert!(findings
+            .iter()
+            .filter(|f| f.code == "lockfile.dynamic-version")
+            .all(|f| f.severity == Severity::Info));
     }
 
     fn poetry_fixture() -> Fixture {

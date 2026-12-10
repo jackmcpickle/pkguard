@@ -12,7 +12,7 @@ preset = "standard"
 # enabled = true                 # report agentic-hygiene findings
 # apply = false                  # reserved for a future fix command
 
-# managers = ["npm", "pnpm", "yarn", "bun", "uv", "cargo", "composer", "bundler", "maven"]
+# managers = ["npm", "pnpm", "yarn", "bun", "uv", "cargo", "composer", "bundler", "maven", "gradle"]
 # jobs = 8
 
 # [manager.npm]                  # per-manager override, beats [policy]

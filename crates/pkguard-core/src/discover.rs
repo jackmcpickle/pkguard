@@ -63,7 +63,7 @@ const NESTED_PM_MARKER_FILES: [&str; 10] = [
     "pom.xml",
 ];
 
-const ROOT_PM_FILES: [&str; 21] = [
+const ROOT_PM_FILES: [&str; 25] = [
     "package.json",
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -85,7 +85,82 @@ const ROOT_PM_FILES: [&str; 21] = [
     "composer.json",
     "composer.lock",
     "pom.xml",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
 ];
+
+const GRADLE_SETTINGS_SCRIPTS: [&str; 2] = ["settings.gradle.kts", "settings.gradle"];
+const GRADLE_BUILD_SCRIPTS: [&str; 2] = ["build.gradle.kts", "build.gradle"];
+
+/// Directories Gradle owns: its project cache and IDE output.
+const GRADLE_SKIP_DIRS: [&str; 2] = [".gradle", "out"];
+
+fn has_any(names: &BTreeSet<String>, files: &[&str]) -> bool {
+    files.iter().any(|f| names.contains(*f))
+}
+
+fn has_gradle_script(names: &BTreeSet<String>) -> bool {
+    has_any(names, &GRADLE_SETTINGS_SCRIPTS) || has_any(names, &GRADLE_BUILD_SCRIPTS)
+}
+
+fn is_build_src(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == "buildSrc")
+}
+
+/// Is `dir` the root of a Gradle build, given whether an ancestor already is?
+///
+/// A settings script always starts a build — that is how an included build in
+/// a composite declares itself. A bare build script only starts one when no
+/// ancestor is a Gradle root: below one it is a subproject, and its
+/// dependencies resolve through the root's settings. `buildSrc` belongs to the
+/// enclosing build whatever it contains.
+fn is_gradle_root(dir: &Path, names: &BTreeSet<String>, inside_gradle: bool) -> bool {
+    if !inside_gradle {
+        return has_gradle_script(names);
+    }
+    has_any(names, &GRADLE_SETTINGS_SCRIPTS) && !is_build_src(dir)
+}
+
+/// Every file under the Gradle build rooted at `root` whose name `wanted`
+/// accepts.
+///
+/// Descends into subprojects and `buildSrc` but stops at a nested build with
+/// its own settings script, a nested git repository, symlinks, and the
+/// directories discovery always skips. Depth is bounded: subprojects sit a few
+/// levels down, and a settings check must not crawl a whole monorepo.
+#[must_use]
+pub fn gradle_build_files(root: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 6;
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let names = dir_names(&dir);
+        let nested_build = has_any(&names, &GRADLE_SETTINGS_SCRIPTS) && !is_build_src(&dir);
+        if dir != root && (nested_build || has_git(&dir)) {
+            continue;
+        }
+        for name in &names {
+            let child = dir.join(name);
+            if child.is_symlink() {
+                continue;
+            }
+            if child.is_dir() {
+                if depth < MAX_DEPTH
+                    && !SKIP_DIRS.contains(&name.as_str())
+                    && !GRADLE_SKIP_DIRS.contains(&name.as_str())
+                {
+                    stack.push((child, depth + 1));
+                }
+            } else if wanted(name) {
+                found.push(child);
+            }
+        }
+    }
+    found.sort();
+    found
+}
 
 fn dir_names(dir: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -211,7 +286,20 @@ struct Walk<'a> {
     maven_modules: BTreeSet<PathBuf>,
 }
 
-fn walk_pm_roots(dir: &Path, is_repo_root: bool, walk: &mut Walk<'_>, roots: &mut Vec<PathBuf>) {
+/// A directory discovery will audit, and whether it is the root of a Gradle
+/// build (a subproject's build script is not).
+struct PmRoot {
+    dir: PathBuf,
+    gradle_root: bool,
+}
+
+fn walk_pm_roots(
+    dir: &Path,
+    is_repo_root: bool,
+    inside_gradle: bool,
+    walk: &mut Walk<'_>,
+    roots: &mut Vec<PmRoot>,
+) {
     let mut names = dir_names(dir);
     if names.contains("pom.xml") {
         if walk.maven_modules.contains(dir) {
@@ -220,13 +308,19 @@ fn walk_pm_roots(dir: &Path, is_repo_root: bool, walk: &mut Walk<'_>, roots: &mu
             walk.maven_modules.extend(crate::maven::module_dirs(dir));
         }
     }
-    if is_repo_root {
-        if has_root_pm_markers(dir, &names) {
-            roots.push(dir.to_path_buf());
-        }
-    } else if has_nested_config(dir, &names) {
-        roots.push(dir.to_path_buf());
+    let gradle_root = is_gradle_root(dir, &names, inside_gradle);
+    let is_root = if is_repo_root {
+        has_root_pm_markers(dir, &names)
+    } else {
+        has_nested_config(dir, &names) || gradle_root
+    };
+    if is_root {
+        roots.push(PmRoot {
+            dir: dir.to_path_buf(),
+            gradle_root,
+        });
     }
+    let child_inside_gradle = inside_gradle || has_gradle_script(&names);
     for name in dir_names(dir) {
         let child = dir.join(&name);
         if skip_dir(walk.repo, &child, &name, &mut walk.ignore) {
@@ -235,7 +329,7 @@ fn walk_pm_roots(dir: &Path, is_repo_root: bool, walk: &mut Walk<'_>, roots: &mu
         if child.is_symlink() || !child.is_dir() || (has_git(&child) && child != walk.repo) {
             continue;
         }
-        walk_pm_roots(&child, false, walk, roots);
+        walk_pm_roots(&child, false, child_inside_gradle, walk, roots);
     }
 }
 
@@ -562,6 +656,42 @@ fn detect_cargo(
     })
 }
 
+/// The file the Gradle audit keys on: a root `gradle.lockfile`, else the
+/// build-wide verification metadata, else the first subproject lockfile — a
+/// multi-project build with locking on may keep none at the root.
+fn gradle_lockfile_path(dir: &Path, names: &BTreeSet<String>) -> Option<PathBuf> {
+    if let Some(root_lock) = existing(dir, names, "gradle.lockfile") {
+        return Some(root_lock);
+    }
+    let verification = dir.join("gradle/verification-metadata.xml");
+    if verification.is_file() {
+        return Some(verification);
+    }
+    gradle_build_files(dir, &|name| name == "gradle.lockfile")
+        .into_iter()
+        .next()
+}
+
+fn detect_gradle(
+    dir: &Path,
+    names: &BTreeSet<String>,
+    gradle_root: bool,
+) -> Option<DetectedManager> {
+    if !gradle_root {
+        return None;
+    }
+    let config_path = GRADLE_SETTINGS_SCRIPTS
+        .iter()
+        .chain(GRADLE_BUILD_SCRIPTS.iter())
+        .find_map(|name| existing(dir, names, name));
+    Some(DetectedManager {
+        manager: Manager::Gradle,
+        role: Role::Primary,
+        lockfile_path: gradle_lockfile_path(dir, names),
+        config_path,
+    })
+}
+
 /// A directory with a `pom.xml` that no reactor above it lists as a module.
 fn detect_maven(dir: &Path, names: &BTreeSet<String>, is_module: bool) -> Option<DetectedManager> {
     if is_module || !names.contains("pom.xml") {
@@ -575,7 +705,7 @@ fn detect_maven(dir: &Path, names: &BTreeSet<String>, is_module: bool) -> Option
     })
 }
 
-fn detect_managers(dir: &Path, is_maven_module: bool) -> Vec<DetectedManager> {
+fn detect_managers(dir: &Path, is_maven_module: bool, gradle_root: bool) -> Vec<DetectedManager> {
     let names = dir_names(dir);
     let pin = PackageManagerPin::from_manifest(dir);
     let js_primary = pick_js_primary(&names, pin.as_ref());
@@ -621,6 +751,9 @@ fn detect_managers(dir: &Path, is_maven_module: bool) -> Vec<DetectedManager> {
     if let Some(detected) = detect_maven(dir, &names, is_maven_module) {
         managers.push(detected);
     }
+    if let Some(detected) = detect_gradle(dir, &names, gradle_root) {
+        managers.push(detected);
+    }
     managers
 }
 
@@ -633,13 +766,13 @@ pub fn discover_projects(root: &Path, sink: &mut dyn FnMut(Project)) {
             maven_modules: BTreeSet::new(),
         };
         let mut roots = Vec::new();
-        walk_pm_roots(&tree, true, &mut walk, &mut roots);
+        walk_pm_roots(&tree, true, false, &mut walk, &mut roots);
         for pm_root in roots {
-            let is_maven_module = walk.maven_modules.contains(&pm_root);
+            let is_maven_module = walk.maven_modules.contains(&pm_root.dir);
             sink(Project {
-                managers: detect_managers(&pm_root, is_maven_module),
+                managers: detect_managers(&pm_root.dir, is_maven_module, pm_root.gradle_root),
                 git_root: is_git.then(|| tree.clone()),
-                root: pm_root,
+                root: pm_root.dir,
             });
         }
     }
@@ -1294,5 +1427,162 @@ mod tests {
             vec![tmp.path().to_path_buf(), tmp.path().join("apps/site")]
         );
         assert_eq!(projects[1].managers[0].manager, Manager::Bundler);
+    }
+
+    // --- gradle ----------------------------------------------------------
+
+    #[test]
+    fn a_groovy_settings_script_is_a_gradle_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "settings.gradle", "rootProject.name = 'x'\n");
+        write(tmp.path(), "build.gradle", "");
+        write(tmp.path(), "gradle.lockfile", "empty=\n");
+
+        let projects = discover(tmp.path());
+        assert_eq!(roles(&projects), vec![(Manager::Gradle, Role::Primary)]);
+        let m = &projects[0].managers[0];
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("settings.gradle").as_path())
+        );
+        assert_eq!(
+            m.lockfile_path.as_deref(),
+            Some(tmp.path().join("gradle.lockfile").as_path())
+        );
+    }
+
+    #[test]
+    fn a_kotlin_build_script_alone_is_a_gradle_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "build.gradle.kts", "");
+
+        let projects = discover(tmp.path());
+        let m = &projects[0].managers[0];
+        assert_eq!(m.manager, Manager::Gradle);
+        assert_eq!(
+            m.config_path.as_deref(),
+            Some(tmp.path().join("build.gradle.kts").as_path())
+        );
+        assert_eq!(m.lockfile_path, None);
+    }
+
+    #[test]
+    fn gradle_subprojects_belong_to_the_root_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "settings.gradle.kts",
+            "include(\"api\", \"lib:core\")\n",
+        );
+        write(tmp.path(), "build.gradle.kts", "");
+        write(tmp.path(), "api/build.gradle.kts", "");
+        write(tmp.path(), "lib/core/build.gradle", "");
+        write(tmp.path(), "buildSrc/settings.gradle.kts", "");
+        write(tmp.path(), "buildSrc/build.gradle.kts", "");
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn an_included_build_with_its_own_settings_is_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "settings.gradle", "includeBuild('plugins')\n");
+        write(tmp.path(), "plugins/settings.gradle", "");
+        write(tmp.path(), "plugins/build.gradle", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![tmp.path().to_path_buf(), tmp.path().join("plugins")]
+        );
+        assert_eq!(projects[1].managers[0].manager, Manager::Gradle);
+    }
+
+    #[test]
+    fn a_gradle_subproject_with_its_own_npm_config_is_npm_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "settings.gradle", "include 'web'\n");
+        write(tmp.path(), "web/build.gradle", "");
+        write(tmp.path(), "web/package.json", "{}");
+        write(tmp.path(), "web/package-lock.json", "{}");
+        // An npm config makes the subproject a project for npm; its Gradle
+        // build script still belongs to the root build.
+        write(tmp.path(), "web/.npmrc", "ignore-scripts=true\n");
+
+        let projects = discover(tmp.path());
+        assert_eq!(projects.len(), 2);
+        assert_eq!(roles(&projects[1..]), vec![(Manager::Npm, Role::Primary)]);
+    }
+
+    #[test]
+    fn verification_metadata_stands_in_for_a_root_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "settings.gradle", "");
+        write(tmp.path(), "gradle/verification-metadata.xml", "<x/>");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects[0].managers[0].lockfile_path.as_deref(),
+            Some(
+                tmp.path()
+                    .join("gradle/verification-metadata.xml")
+                    .as_path()
+            )
+        );
+    }
+
+    #[test]
+    fn a_subproject_lockfile_counts_when_the_root_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "settings.gradle.kts", "include(\"app\")\n");
+        write(tmp.path(), "app/build.gradle.kts", "");
+        write(tmp.path(), "app/gradle.lockfile", "empty=\n");
+        // a separate build's lockfile is not this build's
+        write(tmp.path(), "other/settings.gradle", "");
+        write(tmp.path(), "other/gradle.lockfile", "empty=\n");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects[0].managers[0].lockfile_path.as_deref(),
+            Some(tmp.path().join("app/gradle.lockfile").as_path())
+        );
+    }
+
+    #[test]
+    fn gradle_build_files_skip_caches_output_and_nested_builds() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "build.gradle", "");
+        write(tmp.path(), "dependencies.gradle", "");
+        write(tmp.path(), "app/build.gradle.kts", "");
+        write(tmp.path(), "buildSrc/build.gradle.kts", "");
+        write(tmp.path(), "build/tmp/x.gradle", "");
+        write(tmp.path(), ".gradle/8.14/y.gradle", "");
+        write(tmp.path(), "nested/settings.gradle", "");
+        write(tmp.path(), "nested/build.gradle", "");
+
+        let found = gradle_build_files(tmp.path(), &|name| {
+            Path::new(name).extension().is_some_and(|e| e == "gradle")
+                || name.ends_with(".gradle.kts")
+        });
+        let rel: Vec<_> = found
+            .iter()
+            .map(|p| p.strip_prefix(tmp.path()).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            rel,
+            vec![
+                PathBuf::from("app/build.gradle.kts"),
+                PathBuf::from("build.gradle"),
+                PathBuf::from("buildSrc/build.gradle.kts"),
+                PathBuf::from("dependencies.gradle"),
+            ]
+        );
     }
 }

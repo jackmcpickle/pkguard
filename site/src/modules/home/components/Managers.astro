@@ -6,7 +6,8 @@ const LANGUAGE_BY_MANAGER: Record<string, string> = {
     bundler: "Ruby",
     cargo: "Rust",
     composer: "PHP",
-    maven: "Java",
+    maven: "Java / Kotlin",
+    gradle: "Java / Kotlin",
     npm: "JavaScript",
     pip: "Python",
     pipenv: "Python",
@@ -16,7 +17,7 @@ const LANGUAGE_BY_MANAGER: Record<string, string> = {
     yarn: "JavaScript",
 };
 
-const LANGUAGE_ORDER = ["JavaScript", "Python", "Rust", "PHP", "Ruby", "Java"] as const;
+const LANGUAGE_ORDER = ["JavaScript", "Python", "Rust", "PHP", "Ruby", "Java / Kotlin"] as const;
 
 const grouped = LANGUAGE_ORDER.map((language) => ({
     language,
