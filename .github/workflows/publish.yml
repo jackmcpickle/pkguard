@@ -83,7 +83,9 @@ jobs:
       tag: v${{ needs.bump.outputs.version }}
     secrets:
       HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     permissions:
       contents: write
+      # Ceiling for the called workflow: its crates-io job needs an OIDC token
+      # for crates.io Trusted Publishing.
+      id-token: write
 
