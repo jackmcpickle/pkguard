@@ -43,7 +43,8 @@ running the manager's own audit command. Advisories, deprecations, and
 quarantines are the advisory kinds; everything else is a settings kind.
 
 **Check family** — a group of related settings checks (minimum release age,
-lifecycle scripts, audit gate, registry pinning, lockfiles). Checks are
+lifecycle scripts, audit gate, registry pinning, lockfiles, manager pin,
+integrity, versions, source restrictions, provenance). Checks are
 organised by family, not by manager: `min_age.rs` holds every manager's age
 check.
 _Defined in_: `crates/pkguard-core/src/settings/checks/`
