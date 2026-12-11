@@ -99,8 +99,9 @@ Command reference: https://pkguard.dev/docs/commands/scan
 ## Supported package managers
 
 pkguard has full settings checks and a native audit for: **npm, pnpm, yarn,
-bun, uv, cargo, composer, bundler**. **swiftpm** has settings checks and an
-audit through osv-scanner; **cocoapods** has settings checks only.
+bun, uv, cargo, composer, bundler**. **maven**, **gradle**, and **swiftpm**
+have settings checks and an audit through osv-scanner; **cocoapods** has
+settings checks only.
 
 It detects but does not yet fully check: **poetry, pip, pipenv**.
 
@@ -111,6 +112,7 @@ By language:
 - Rust: cargo
 - PHP: composer
 - Ruby: bundler
+- Java / Kotlin: maven, gradle
 - Swift: swiftpm, cocoapods
 
 Each manager maps to its own lockfile, config file, and audit command. For
@@ -190,13 +192,15 @@ Yes. Pass `--no-audit` to skip every live package-manager audit. Settings
 checks still run because they only read files.
 
 **Does it send my code anywhere?**
-No. pkguard runs locally. The only network traffic comes from the package
-managers themselves when they fetch advisories, and `--no-audit` turns that off.
+No. pkguard runs locally. The only network traffic comes from the audit tools
+it runs (the package managers' own audits, or osv-scanner for maven, gradle,
+and swiftpm, which sends package names and versions to osv.dev and, for maven,
+deps.dev). `--no-audit` turns that off.
 
 **Which managers does it support?**
 npm, pnpm, yarn, bun, uv, cargo, composer, and bundler are fully supported.
-swiftpm has settings checks and an osv-scanner audit; cocoapods has settings
-checks only. poetry, pip, and pipenv are detected only.
+maven, gradle, and swiftpm have settings checks and an osv-scanner audit;
+cocoapods has settings checks only. poetry, pip, and pipenv are detected only.
 
 **How do I use it in CI?**
 Run `pkguard scan . --preset strict --format json`. The JSON output is stable
