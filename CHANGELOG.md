@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [1.3.2](https://github.com/jackmcpickle/pkguard/compare/v1.3.1...v1.3.2) (2026-12-11)
+
+### Bug Fixes
+
+* **release:** publish to crates.io with Trusted Publishing ([#56](https://github.com/jackmcpickle/pkguard/issues/56)) ([a3df87e](https://github.com/jackmcpickle/pkguard/commit/a3df87e84a084ee317d0379f7f5acce347c4ba14))
+
 ## [1.3.1](https://github.com/jackmcpickle/pkguard/compare/v1.3.0...v1.3.1) (2026-12-11)
 
 ## [1.3.0](https://github.com/jackmcpickle/pkguard/compare/v1.2.1...v1.3.0) (2026-12-11)
