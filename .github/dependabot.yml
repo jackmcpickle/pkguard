@@ -40,6 +40,12 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+    # astro check refuses TypeScript 7 ("install TypeScript 6 instead"). Its
+    # replacement, @astrojs/ts-content-mapper, needs TS 7.1+. Drop this once
+    # the site moves off astro check.
+    ignore:
+      - dependency-name: typescript
+        versions: [">=7"]
     commit-message:
       prefix: chore
       include: scope
