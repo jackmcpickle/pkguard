@@ -10,8 +10,6 @@ on:
     secrets:
       HOMEBREW_TAP_DEPLOY_KEY:
         required: true
-      CARGO_REGISTRY_TOKEN:
-        required: false
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -76,27 +74,29 @@ jobs:
             gh release create "$TAG" --title "$TAG" --notes-file "$notes_file"
           fi
 
+  # Trusted Publishing: crates.io trusts publish.yml and release.yml in this
+  # repo for both crates, and swaps the job's OIDC token for a short-lived
+  # publish token that the action revokes when the job ends. No stored secret.
   crates-io:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
       - name: Publish to crates.io
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
-            echo "::warning::CARGO_REGISTRY_TOKEN is not set; skipping crates.io publish."
-            exit 0
-          fi
-          # --workspace publishes pkguard-core before pkguard and waits for the
-          # index to catch up in between.
-          cargo publish --workspace --locked
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        # --workspace publishes pkguard-core before pkguard and waits for the
+        # index to catch up in between.
+        run: cargo publish --workspace --locked
 
   binaries:
     needs: create-release

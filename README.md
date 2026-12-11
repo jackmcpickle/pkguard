@@ -304,7 +304,7 @@ Pushes to `main` that change the crates (or **Publish** → *Run workflow*) run 
 
 Publish then calls `.github/workflows/release.yml`: tests, a GitHub release whose notes come from the matching `CHANGELOG.md` section (or generated notes if that section is empty), and per-platform binaries. A `v*` tag that is not from that auto-release commit, or **Release** → *Run workflow*, does the same.
 
-The publish job needs `DEPLOY_KEY` so the release commit can land on `main` under branch rulesets. There is no npm publish. After binaries upload, release rewrites [jackmcpickle/homebrew-pkguard](https://github.com/jackmcpickle/homebrew-pkguard) and pushes with `HOMEBREW_TAP_DEPLOY_KEY`.
+The publish job needs `DEPLOY_KEY` so the release commit can land on `main` under branch rulesets. There is no npm publish. crates.io publishing uses [Trusted Publishing](https://crates.io/docs/trusted-publishing): both crates trust `publish.yml` and `release.yml` in this repo, and the job exchanges its GitHub OIDC token for a short-lived publish token, so there is no registry secret to rotate. After binaries upload, release rewrites [jackmcpickle/homebrew-pkguard](https://github.com/jackmcpickle/homebrew-pkguard) and pushes with `HOMEBREW_TAP_DEPLOY_KEY`.
 
 ## License
 
