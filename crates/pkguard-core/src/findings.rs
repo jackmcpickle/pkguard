@@ -79,13 +79,15 @@ pub struct Finding {
 }
 
 pub mod codes {
-    /// Frozen semantic contract shared with the TS version.
+    /// Every settings, agentic and discovery code pkguard can emit.
+    ///
+    /// CI pipelines and SARIF consumers key on these, so they are a contract:
+    /// add a code here when a check emits a new one (the
+    /// `every_emitted_settings_code_is_registered` test fails otherwise), and
+    /// never rename or remove a released one.
     ///
     /// Advisory findings additionally use their upstream advisory id as the
-    /// code. Codes may be added (the JVM and Swift managers added the
-    /// `version.*` family, `pm.wrapper-*`, `integrity.verification-*`,
-    /// `registry.deprecated`, `source.branch-ref`, `source.unversioned` and
-    /// `lockfile.out-of-sync`); an existing code is never renamed or removed.
+    /// code.
     pub const STATIC_FINDING_CODES: [&str; 53] = [
         "advisory.abandoned",
         "advisory.unknown",
@@ -164,9 +166,8 @@ mod tests {
         );
     }
 
-    // The finding codes are a frozen semantic contract with the TS version
-    // (CI pipelines and SARIF consumers key on them). Extracted from
-    // src/settings.ts, src/agentic.ts, src/discover.ts, src/advisory-report.ts.
+    // Pins the released codes so a rename or removal fails here. New codes
+    // go into both this list and STATIC_FINDING_CODES.
     #[test]
     fn static_finding_codes_are_frozen() {
         let expected = [

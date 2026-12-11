@@ -24,7 +24,6 @@ indicatif = { workspace = true }
 anstream = { workspace = true }
 anstyle = { workspace = true }
 owo-colors = { workspace = true }
-dialoguer = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

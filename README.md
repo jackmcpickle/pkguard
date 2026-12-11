@@ -49,6 +49,27 @@ Or build from source (requires a Rust toolchain):
 cargo install --path crates/pkguard
 ```
 
+### Audit tools
+
+Settings checks only read files. The live advisory audit shells out to one tool per manager, and that tool must be on `PATH`. Without it the manager gets `pm.missing-binary` and the run exits `2` (pass `--no-audit` to skip audits instead).
+
+| Manager | Binary on `PATH` | Audit command | Install |
+|---|---|---|---|
+| npm | `npm` | `npm audit --json` | ships with npm |
+| pnpm | `pnpm` | `pnpm audit --json` | ships with pnpm |
+| yarn Berry | `yarn` | `yarn npm audit --json` | ships with yarn 2+ |
+| bun | `bun` | `bun audit --json` | ships with bun |
+| uv | `uv` | `uv audit --output-format json --frozen` | ships with uv |
+| cargo | `cargo` | `cargo audit --json` | `cargo install cargo-audit --locked` |
+| composer | `composer` | `composer audit --format json --locked` | ships with Composer 2.4+ |
+| bundler | `bundle-audit` | `bundle-audit check --format json` | `gem install bundler-audit` |
+| maven | `osv-scanner` | `osv-scanner scan source --format json -L pom.xml` | `brew install osv-scanner` |
+| gradle | `osv-scanner` | `osv-scanner scan source --format json --recursive .` | `brew install osv-scanner` |
+| swiftpm | `osv-scanner` | `osv-scanner scan source --format json --lockfile <Package.resolved>` | `brew install osv-scanner` (2.4+) |
+| cocoapods | none | no audit: OSV has no CocoaPods data | |
+
+osv-scanner sends package names and versions to [osv.dev](https://osv.dev), and for Maven also resolves transitive dependencies through deps.dev, so these three audits need network access.
+
 ## Usage
 
 ```bash
@@ -143,9 +164,22 @@ When `--fix` repairs `registry.unpinned` it picks a URL in this order: the confi
 | lockfile required | yes | yes | yes |
 | packageManager pin required | no | yes | yes |
 
+### Which managers each policy field applies to
+
+A field only affects managers that have the setting it gates. For the rest it is ignored, with no finding.
+
+| Field | Applies to |
+|---|---|
+| `min_release_age_days` | npm, pnpm, yarn, bun, uv, cargo, bundler |
+| `ignore_scripts` | npm, pnpm, yarn, bun, composer |
+| `require_pm_pin` | npm, pnpm, yarn, bun (`packageManager`); maven, gradle (the wrapper) |
+| `require_lockfile` | every manager except maven, which has no lockfile |
+| `registry` | npm, pnpm, yarn, bun, uv, maven (the catch-all `settings.xml` mirror). Gradle, SwiftPM and CocoaPods have their own repository checks, but they never compare against `registry` |
+| `audit_level` | every manager with an audit tool (see [Audit tools](#audit-tools)); not cocoapods |
+
 ## What it checks
 
-Checks are organized by **check family**, not by manager: one deep module per question (scripts, release-age gate, lockfile, registry pin, audit gate, source restrictions, packageManager pin), with per-manager variation passed in as data.
+Checks are organized by **check family**, not by manager: one deep module per question (install scripts, release-age gate, lockfile, registry pin, audit gate, source restrictions, manager pin, integrity, versions, provenance), with per-manager variation passed in as data.
 
 For npm today that means, read from `.npmrc` and `package.json`:
 
@@ -271,15 +305,15 @@ For CocoaPods, from `Podfile` and `Podfile.lock`:
 
 Both manifests are read as text, not run, so a dependency built in Swift or Ruby logic is not seen.
 
-Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are unchanged from the previous build, so anything keying off codes keeps working.
+Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are stable across releases: new codes get added, but a released code is never renamed or removed, so anything keying off codes keeps working.
 
 ## Advisory audits
 
-When the manager binary is present, pkguard shells out to the native audit (`npm audit --json`, `pnpm audit --json`, `yarn npm audit --json`, `bun audit --json`, `uv audit`, `cargo audit --json`, `composer audit`, `bundle-audit check`; for managers without one, osv-scanner: `osv-scanner scan source --format json -L pom.xml` for maven, `osv-scanner scan source --format json --recursive .` for Gradle, and `osv-scanner scan source --format json --lockfile <Package.resolved>` for SwiftPM) and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
+When the manager's audit tool is present (see [Audit tools](#audit-tools)), pkguard runs it and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
 
-**Maven advisories come from osv-scanner.** Maven has no audit of its own. osv-scanner resolves transitive dependencies through deps.dev, so the audit needs network access. It groups a GHSA and its CVE twin, and pkguard reports the group once under its GHSA id.
+**Maven and Gradle advisories come from osv-scanner.** Neither has an audit of its own. osv-scanner groups a GHSA and its CVE twin, and pkguard reports the group once under its GHSA id. For Gradle it reads `gradle.lockfile` and `gradle/verification-metadata.xml`, not the build scripts.
 
 **SwiftPM audits need osv-scanner 2.4 or later**, the first release to read `Package.resolved` by default. osv-scanner lists the GHSA and CVE records for one vulnerability separately and groups them; pkguard reports one finding per group, coded by its GHSA. A package with no `Package.resolved` is not scanned. CocoaPods has no advisory audit: osv-scanner can read `Podfile.lock`, but OSV has no CocoaPods ecosystem to match pods against, so it would only ever report clean.
 
@@ -288,10 +322,12 @@ When the manager binary is present, pkguard shells out to the native audit (`npm
 Requires a stable Rust toolchain.
 
 ```bash
-cargo test              # run the test suite
-cargo clippy            # lint
+cargo test --workspace  # run the test suite
+cargo clippy --workspace --all-targets --all-features --locked  # lint (same as CI)
 cargo fmt               # format
 cargo run -p pkguard -- scan .
+node --test scripts/*.test.mjs scripts/*.test.cjs  # release scripts + README/llms drift checks
+pnpm --dir site install --frozen-lockfile && pnpm --dir site run check && pnpm --dir site run build  # docs site
 ```
 
 The workspace is two crates: `pkguard-core` (discovery, config, checks, advisory pipeline) and `pkguard` (the CLI: clap, rendering, progress).
