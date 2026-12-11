@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [1.3.0](https://github.com/jackmcpickle/pkguard/compare/v1.2.1...v1.3.0) (2026-12-11)
+
+### Features
+
+* add Gradle, Maven, SwiftPM and CocoaPods managers ([#53](https://github.com/jackmcpickle/pkguard/issues/53)) ([4376759](https://github.com/jackmcpickle/pkguard/commit/437675996607d37e6ee4816c83a77b4e3e1017da))
+
 ## [1.2.1](https://github.com/jackmcpickle/pkguard/compare/v1.2.0...v1.2.1) (2026-08-29)
 ## [1.2.0](https://github.com/jackmcpickle/pkguard/compare/v1.1.5...v1.2.0) (2026-08-26)
 
