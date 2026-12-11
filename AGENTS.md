@@ -18,13 +18,15 @@ cargo clippy --workspace --all-targets --all-features --locked
 cargo fmt                                           # format
 cargo run -p pkguard -- scan .                      # run the CLI
 cargo run -q -p pkguard -- dump-catalog > site/src/generated/catalog.json  # refresh docs data
-npm run check --prefix site && npm run build --prefix site                 # site
+pnpm --dir site install --frozen-lockfile && pnpm --dir site run check && pnpm --dir site run build  # site (pnpm, not npm)
+node --test scripts/*.test.mjs scripts/*.test.cjs                          # release + docs-drift scripts
 ```
 
 ## Rules
 
 - The docs site renders `site/src/generated/catalog.json`, dumped from the binary. If you change the CLI surface, `Manager`, or preset defaults, regenerate it — CI diffs it against a fresh dump.
-- Finding codes and exit codes 0/1/2 are contracts; do not change them without a decision.
+- Finding codes and exit codes 0/1/2 are contracts. A new code is fine: register it in `STATIC_FINDING_CODES` (`findings.rs`; a test enforces this) and reuse an existing code or family prefix when the meaning matches. Renaming or removing a released code needs a decision.
+- Adding a manager touches the README (manager list, `--fix` table, a "What it checks" section, audit-tools table) and `site/public/llms-full.txt`, which is hand-written; `scripts/docs-managers.test.mjs` fails when a manager is missing from either.
 - `scan` is read-only **unless `--fix` is passed**; the default path must never open a file for writing.
 - Managers live in one exhaustive `Manager` enum (`crates/pkguard-core/src/manager.rs`); add capabilities there, never in a side table. `Manager::ported()` must track the settings/advisories match arms.
 - Settings checks are organized by check family (`settings/checks/`), not by manager.

@@ -192,7 +192,8 @@ fn fix_never_rewrites_gradle_build_scripts() {
     write(&dir, "gradle.lockfile", "empty=\n");
     let before = fs::read(dir.join("build.gradle")).unwrap();
     let bin = fake_osv(tmp.path(), OSV_CLEAN, 0);
-    scan_cmd(tmp.path(), &bin).arg("--fix").assert();
+    // Exit code is irrelevant (findings remain); only the files on disk matter.
+    scan_cmd(tmp.path(), &bin).arg("--fix").output().unwrap();
     assert_eq!(fs::read(dir.join("build.gradle")).unwrap(), before);
     assert!(!dir.join("settings.gradle").exists());
     assert!(!dir.join("gradle/verification-metadata.xml").exists());
