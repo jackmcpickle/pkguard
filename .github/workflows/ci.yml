@@ -27,9 +27,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Release helper scripts
+      - name: Release scripts and docs drift
         run: |
-          node --test scripts/release-notes.test.mjs scripts/cargo-version-updater.test.cjs scripts/catalog-version-updater.test.cjs scripts/homebrew-formula.test.mjs
+          node --test scripts/*.test.mjs scripts/*.test.cjs
 
 
   site:
