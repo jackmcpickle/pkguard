@@ -395,6 +395,26 @@ fn scan_reports_a_cargo_workspace_as_one_project_covered_by_the_root_lockfile() 
 }
 
 #[test]
+fn scan_from_a_relative_root_folds_a_member_that_names_its_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    cargo_workspace(tmp.path());
+    fs::write(
+        tmp.path().join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nworkspace = \"../..\"\n",
+    )
+    .unwrap();
+
+    let stdout = stdout_of(
+        &scan_here_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .assert()
+            .code(1),
+    );
+    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(!stdout.contains("lockfile.missing"), "stdout was: {stdout}");
+}
+
+#[test]
 fn scan_fix_writes_one_cargo_config_at_the_workspace_root() {
     let tmp = tempfile::tempdir().unwrap();
     cargo_workspace(tmp.path());

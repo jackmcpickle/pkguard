@@ -480,8 +480,20 @@ fn cargo_workspace_root(dir: &Path, manifest: Option<&toml::Table>) -> Option<Ca
 /// is never audited here, so a crate pointing at one stays its own project.
 fn names_scanned_workspace(dir: &Path, manifest: &toml::Table, repo: &Path) -> Option<bool> {
     let named = manifest.get("package")?.get("workspace")?.as_str()?;
-    let root = normalize(&dir.join(named));
-    Some(root != dir && root.starts_with(repo) && root.join("Cargo.toml").is_file())
+    // The walk's paths are written the way the scan root was given (`.` under
+    // `scan .`), so they only compare once each is made absolute.
+    let inside_scan = || {
+        let root = lexical_absolute(&dir.join(named))?;
+        let scanned = root != lexical_absolute(dir)? && root.starts_with(lexical_absolute(repo)?);
+        Some(scanned && root.join("Cargo.toml").is_file())
+    };
+    Some(inside_scan().unwrap_or(false))
+}
+
+/// `path` made absolute and stripped of `.` and `..`, without touching the
+/// filesystem.
+pub(crate) fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path).ok().map(|path| normalize(&path))
 }
 
 /// Resolve `.` and `..` lexically, without touching the filesystem.

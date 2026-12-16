@@ -1,7 +1,7 @@
 //! Plan and apply settings fixes. Reads and writes config files; never
 //! touches lockfiles or package versions.
 
-use crate::discover::{normalize, Project};
+use crate::discover::{lexical_absolute, normalize, Project};
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
 use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue};
@@ -250,6 +250,11 @@ fn write_inside_root(file: &Path, body: &str, root: &Path) -> Result<(), SkipRea
 /// Lexical path of `file` beneath `root`, or `None` when it is not beneath it.
 /// Containment is re-checked by `cap-std` on every component during the write;
 /// this only turns the planned path into something root-relative.
+///
+/// A fix path and a project root are both written the way the scan root was
+/// given, so under `scan .` both are relative to the working directory. Each
+/// is resolved against that directory on its own: joining one onto the other
+/// would count the project's path twice.
 fn relative_to_root(file: &Path, root: &Path) -> Option<PathBuf> {
     let absolute = lexical_absolute(file)?;
     let relative = absolute.strip_prefix(lexical_absolute(root)?).ok()?;
@@ -257,17 +262,6 @@ fn relative_to_root(file: &Path, root: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(relative.to_path_buf())
-}
-
-/// `path` made absolute and stripped of `.` and `..`, without touching the
-/// filesystem.
-///
-/// A fix path and a project root are both written the way the scan root was
-/// given, so under `scan .` both are relative to the working directory. Each
-/// is resolved against that directory on its own: joining one onto the other
-/// would count the project's path twice.
-fn lexical_absolute(path: &Path) -> Option<PathBuf> {
-    std::path::absolute(path).ok().map(|path| normalize(&path))
 }
 
 /// Claim an unused temp name next to `relative` with `create_new`, so an
