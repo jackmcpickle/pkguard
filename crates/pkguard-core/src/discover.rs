@@ -1,8 +1,9 @@
 use crate::manager::{Manager, PackageManagerPin};
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{IncrementalIgnore, WalkBuilder};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,12 +229,13 @@ fn has_root_pm_markers(dir: &Path, names: &BTreeSet<String>) -> bool {
         || has_xcode_swiftpm(dir, names)
 }
 
-fn has_nested_config(dir: &Path, names: &BTreeSet<String>) -> bool {
+fn has_nested_config(dir: &Path, names: &BTreeSet<String>, member: Member) -> bool {
     NESTED_CONFIGS.iter().any(|f| names.contains(*f))
         || NESTED_PM_MARKER_FILES.iter().any(|f| names.contains(*f))
-        || has_requirements_txt(names)
         || has_tool_table(dir, "poetry")
-        || has_project_table(dir)
+        // uv resolves a workspace member, so neither its `[project]` table nor
+        // a requirements file beside it reads as a pip project.
+        || (!member.uv && (has_requirements_txt(names) || has_project_table(dir)))
         || has_xcode_swiftpm(dir, names)
 }
 
@@ -345,21 +347,201 @@ struct Walk<'a> {
     maven_modules: BTreeSet<PathBuf>,
 }
 
-/// A directory discovery will audit, and whether it is the root of a Gradle
-/// build (a subproject's build script is not).
+/// A directory discovery will audit, whether it is the root of a Gradle
+/// build (a subproject's build script is not), and which of its manifests
+/// belong to a workspace rooted above it.
 struct PmRoot {
     dir: PathBuf,
     gradle_root: bool,
+    member: Member,
+}
+
+/// Which workspaces rooted above a directory own its manifests. A member
+/// resolves through the workspace root — one lockfile, one config — so those
+/// manifests never make it a project, and never detect a manager in it.
+#[derive(Clone, Copy, Default)]
+struct Member {
+    cargo: bool,
+    uv: bool,
+}
+
+impl Member {
+    /// Drop the files the owning workspaces account for.
+    fn strip(self, names: &mut BTreeSet<String>) {
+        if self.cargo {
+            names.remove("Cargo.toml");
+            names.remove("Cargo.lock");
+        }
+        if self.uv {
+            names.remove("uv.toml");
+        }
+    }
+}
+
+/// What the walk is inside at a directory: a Gradle build, and the nearest
+/// workspace of each kind.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    gradle: bool,
+    cargo: Option<&'a CargoWorkspace>,
+    uv: Option<&'a GlobWorkspace>,
+}
+
+/// A workspace that lists its members as globs relative to its root, with
+/// `!` marking an exclusion.
+struct GlobWorkspace {
+    root: PathBuf,
+    members: Override,
+}
+
+impl GlobWorkspace {
+    fn new(root: &Path, patterns: impl IntoIterator<Item = String>) -> Self {
+        let mut builder = OverrideBuilder::new(root);
+        for pattern in patterns {
+            // A pattern the matcher rejects lists no member we can name.
+            let _ = builder.add(&anchored(&pattern));
+        }
+        Self {
+            root: root.to_path_buf(),
+            members: builder.build().unwrap_or_else(|_| Override::empty()),
+        }
+    }
+
+    fn owns(&self, dir: &Path) -> bool {
+        dir.strip_prefix(&self.root)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .is_some_and(|relative| self.members.matched(relative, true).is_whitelist())
+    }
+}
+
+/// Pin a member glob to the workspace root. Unanchored, `apps` would match a
+/// directory of that name at any depth.
+fn anchored(pattern: &str) -> String {
+    let (negation, body) = pattern
+        .strip_prefix('!')
+        .map_or(("", pattern), |body| ("!", body));
+    let body = body.trim_start_matches("./").trim_matches('/');
+    format!("{negation}/{body}")
+}
+
+fn string_list(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
+    value
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+}
+
+/// The workspace `dir` roots, when its `pyproject.toml` has a
+/// `[tool.uv.workspace]` table.
+fn uv_workspace_root(dir: &Path) -> Option<GlobWorkspace> {
+    let table = pyproject_table(dir)?;
+    let workspace = table.get("tool")?.get("uv")?.get("workspace")?.as_table()?;
+    let members = string_list(workspace.get("members")).map(str::to_string);
+    let exclude = string_list(workspace.get("exclude")).map(|path| format!("!{path}"));
+    Some(GlobWorkspace::new(dir, members.chain(exclude)))
+}
+
+/// The Cargo workspace the walk is inside: its root, and the directories its
+/// `workspace.exclude` keeps out of it.
+struct CargoWorkspace {
+    root: PathBuf,
+    exclude: Vec<PathBuf>,
+}
+
+impl CargoWorkspace {
+    /// Cargo's own rule: a package below a workspace root belongs to it unless
+    /// `workspace.exclude` covers the package's directory.
+    fn owns(&self, dir: &Path) -> bool {
+        dir != self.root && !self.exclude.iter().any(|path| dir.starts_with(path))
+    }
+}
+
+fn cargo_manifest(dir: &Path) -> Option<toml::Table> {
+    let raw = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    toml::from_str::<toml::Table>(&raw).ok()
+}
+
+/// The workspace `dir` roots, when its `Cargo.toml` has a `[workspace]` table.
+fn cargo_workspace_root(dir: &Path, manifest: Option<&toml::Table>) -> Option<CargoWorkspace> {
+    let workspace = manifest?.get("workspace")?.as_table()?;
+    let exclude = string_list(workspace.get("exclude"))
+        .map(|path| dir.join(path))
+        .collect();
+    Some(CargoWorkspace {
+        root: dir.to_path_buf(),
+        exclude,
+    })
+}
+
+/// Whether the manifest's `package.workspace` names a workspace root this
+/// scan covers. `None` when the key is absent. A root outside the scanned repo
+/// is never audited here, so a crate pointing at one stays its own project.
+fn names_scanned_workspace(dir: &Path, manifest: &toml::Table, repo: &Path) -> Option<bool> {
+    let named = manifest.get("package")?.get("workspace")?.as_str()?;
+    // The walk's paths are written the way the scan root was given (`.` under
+    // `scan .`), so they only compare once each is made absolute.
+    let inside_scan = || {
+        let root = lexical_absolute(&dir.join(named))?;
+        let scanned = root != lexical_absolute(dir)? && root.starts_with(lexical_absolute(repo)?);
+        Some(scanned && root.join("Cargo.toml").is_file())
+    };
+    Some(inside_scan().unwrap_or(false))
+}
+
+/// `path` made absolute and stripped of `.` and `..`, without touching the
+/// filesystem.
+pub(crate) fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path).ok().map(|path| normalize(&path))
+}
+
+/// Resolve `.` and `..` lexically, without touching the filesystem.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn walk_pm_roots(
     dir: &Path,
     is_repo_root: bool,
-    inside_gradle: bool,
+    scope: Scope<'_>,
     walk: &mut Walk<'_>,
     roots: &mut Vec<PmRoot>,
 ) {
     let mut names = dir_names(dir);
+    let manifest = names
+        .contains("Cargo.toml")
+        .then(|| cargo_manifest(dir))
+        .flatten();
+    let cargo_workspace = cargo_workspace_root(dir, manifest.as_ref());
+    let uv_workspace = names
+        .contains("pyproject.toml")
+        .then(|| uv_workspace_root(dir))
+        .flatten();
+    let member = Member {
+        cargo: names.contains("Cargo.toml")
+            && cargo_workspace.is_none()
+            && manifest
+                .as_ref()
+                .and_then(|manifest| names_scanned_workspace(dir, manifest, walk.repo))
+                .unwrap_or_else(|| scope.cargo.is_some_and(|workspace| workspace.owns(dir))),
+        // A directory with its own `uv.lock` resolves on its own.
+        uv: names.contains("pyproject.toml")
+            && uv_workspace.is_none()
+            && !names.contains("uv.lock")
+            && scope.uv.is_some_and(|workspace| workspace.owns(dir)),
+    };
+    member.strip(&mut names);
     if names.contains("pom.xml") {
         if walk.maven_modules.contains(dir) {
             names.remove("pom.xml");
@@ -367,19 +549,24 @@ fn walk_pm_roots(
             walk.maven_modules.extend(crate::maven::module_dirs(dir));
         }
     }
-    let gradle_root = is_gradle_root(dir, &names, inside_gradle);
+    let gradle_root = is_gradle_root(dir, &names, scope.gradle);
     let is_root = if is_repo_root {
         has_root_pm_markers(dir, &names)
     } else {
-        has_nested_config(dir, &names) || gradle_root
+        has_nested_config(dir, &names, member) || gradle_root
     };
     if is_root {
         roots.push(PmRoot {
             dir: dir.to_path_buf(),
             gradle_root,
+            member,
         });
     }
-    let child_inside_gradle = inside_gradle || has_gradle_script(&names);
+    let child_scope = Scope {
+        gradle: scope.gradle || has_gradle_script(&names),
+        cargo: cargo_workspace.as_ref().or(scope.cargo),
+        uv: uv_workspace.as_ref().or(scope.uv),
+    };
     for name in dir_names(dir) {
         let child = dir.join(&name);
         if skip_dir(walk.repo, &child, &name, &mut walk.ignore) {
@@ -388,7 +575,7 @@ fn walk_pm_roots(
         if child.is_symlink() || !child.is_dir() || (has_git(&child) && child != walk.repo) {
             continue;
         }
-        walk_pm_roots(&child, false, child_inside_gradle, walk, roots);
+        walk_pm_roots(&child, false, child_scope, walk, roots);
     }
 }
 
@@ -802,8 +989,11 @@ fn detect_cocoapods(dir: &Path, names: &BTreeSet<String>) -> Option<DetectedMana
     })
 }
 
-fn detect_managers(dir: &Path, is_maven_module: bool, gradle_root: bool) -> Vec<DetectedManager> {
-    let names = dir_names(dir);
+fn detect_managers(pm_root: &PmRoot, is_maven_module: bool) -> Vec<DetectedManager> {
+    let dir = pm_root.dir.as_path();
+    let member = pm_root.member;
+    let mut names = dir_names(dir);
+    member.strip(&mut names);
     let pin = PackageManagerPin::from_manifest(dir);
     let js_primary = pick_js_primary(&names, pin.as_ref());
     let mut managers = Vec::new();
@@ -818,8 +1008,12 @@ fn detect_managers(dir: &Path, is_maven_module: bool, gradle_root: bool) -> Vec<
     {
         managers.push(detected);
     }
-    let uv = detect_uv(dir, &names, js_primary);
-    let uv_present = uv.is_some();
+    // A uv workspace member is resolved by the root's `uv.lock`: neither a uv
+    // project of its own nor a bare pip one.
+    let uv = (!member.uv)
+        .then(|| detect_uv(dir, &names, js_primary))
+        .flatten();
+    let uv_present = uv.is_some() || member.uv;
     if let Some(detected) = uv {
         managers.push(detected);
     }
@@ -848,7 +1042,7 @@ fn detect_managers(dir: &Path, is_maven_module: bool, gradle_root: bool) -> Vec<
     if let Some(detected) = detect_maven(dir, &names, is_maven_module) {
         managers.push(detected);
     }
-    if let Some(detected) = detect_gradle(dir, &names, gradle_root) {
+    if let Some(detected) = detect_gradle(dir, &names, pm_root.gradle_root) {
         managers.push(detected);
     }
     if let Some(detected) = detect_swiftpm(dir, &names) {
@@ -869,11 +1063,16 @@ pub fn discover_projects(root: &Path, sink: &mut dyn FnMut(Project)) {
             maven_modules: BTreeSet::new(),
         };
         let mut roots = Vec::new();
-        walk_pm_roots(&tree, true, false, &mut walk, &mut roots);
+        let scope = Scope {
+            gradle: false,
+            cargo: None,
+            uv: None,
+        };
+        walk_pm_roots(&tree, true, scope, &mut walk, &mut roots);
         for pm_root in roots {
             let is_maven_module = walk.maven_modules.contains(&pm_root.dir);
             sink(Project {
-                managers: detect_managers(&pm_root.dir, is_maven_module, pm_root.gradle_root),
+                managers: detect_managers(&pm_root, is_maven_module),
                 git_root: is_git.then(|| tree.clone()),
                 root: pm_root.dir,
             });
@@ -1097,26 +1296,20 @@ mod tests {
         assert!(found.contains(&(Manager::Cargo, Role::Primary)));
     }
 
+    const CARGO_WORKSPACE: &str = "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n";
+    const CARGO_PACKAGE: &str = "[package]\nname = \"pkguard\"\nversion = \"0.1.0\"\n";
+
     #[test]
-    fn cargo_workspace_members_are_separate_projects() {
+    fn cargo_workspace_members_belong_to_the_workspace_root() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir(tmp.path().join(".git")).unwrap();
-        write(
-            tmp.path(),
-            "Cargo.toml",
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/pkguard\"]\n",
-        );
+        write(tmp.path(), "Cargo.toml", CARGO_WORKSPACE);
         write(tmp.path(), "Cargo.lock", "");
-        write(
-            tmp.path(),
-            "crates/pkguard/Cargo.toml",
-            "[package]\nname = \"pkguard\"\nversion = \"0.1.0\"\n",
-        );
+        write(tmp.path(), "crates/pkguard/Cargo.toml", CARGO_PACKAGE);
 
         let projects = discover(tmp.path());
-        assert_eq!(projects.len(), 2);
+        assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].root, tmp.path());
-        assert_eq!(projects[1].root, tmp.path().join("crates/pkguard"));
 
         let root = &projects[0].managers[0];
         assert_eq!(root.manager, Manager::Cargo);
@@ -1125,11 +1318,247 @@ mod tests {
             root.lockfile_path.as_deref(),
             Some(tmp.path().join("Cargo.lock").as_path())
         );
+    }
 
-        let member = &projects[1].managers[0];
-        assert_eq!(member.manager, Manager::Cargo);
-        assert_eq!(member.role, Role::Primary);
-        assert_eq!(member.lockfile_path, None);
+    #[test]
+    fn a_crate_the_workspace_excludes_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"tools/fuzz\"]\n",
+        );
+        write(tmp.path(), "Cargo.lock", "");
+        write(tmp.path(), "crates/pkguard/Cargo.toml", CARGO_PACKAGE);
+        write(tmp.path(), "tools/fuzz/Cargo.toml", CARGO_PACKAGE);
+        write(tmp.path(), "tools/fuzz/Cargo.lock", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![tmp.path().to_path_buf(), tmp.path().join("tools/fuzz")]
+        );
+        let fuzz = &projects[1].managers[0];
+        assert_eq!(fuzz.manager, Manager::Cargo);
+        assert_eq!(
+            fuzz.lockfile_path.as_deref(),
+            Some(tmp.path().join("tools/fuzz/Cargo.lock").as_path())
+        );
+    }
+
+    #[test]
+    fn a_crate_naming_its_workspace_belongs_to_that_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"../sibling\"]\n",
+        );
+        write(tmp.path(), "ws/Cargo.lock", "");
+        write(
+            tmp.path(),
+            "sibling/Cargo.toml",
+            "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nworkspace = \"../ws\"\n",
+        );
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().join("ws")]);
+    }
+
+    #[test]
+    fn a_crate_naming_a_workspace_outside_the_scan_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write(tmp.path(), "ws/Cargo.toml", "[workspace]\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nworkspace = \"../ws\"\n",
+        );
+
+        assert_eq!(project_roots(&repo), vec![repo.clone()]);
+    }
+
+    #[test]
+    fn a_crate_naming_a_workspace_with_no_manifest_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        fs::create_dir(tmp.path().join("ws")).unwrap();
+        write(
+            tmp.path(),
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nworkspace = \"../ws\"\n",
+        );
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().join("app")]);
+    }
+
+    #[test]
+    fn a_workspace_member_with_its_own_npm_project_is_audited_for_npm_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "Cargo.toml", CARGO_WORKSPACE);
+        write(tmp.path(), "Cargo.lock", "");
+        write(tmp.path(), "crates/wasm/Cargo.toml", CARGO_PACKAGE);
+        write(tmp.path(), "crates/wasm/package.json", "{}");
+        write(tmp.path(), "crates/wasm/package-lock.json", "{}");
+        write(tmp.path(), "crates/wasm/.npmrc", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[1].root, tmp.path().join("crates/wasm"));
+        let managers: Vec<Manager> = projects[1].managers.iter().map(|m| m.manager).collect();
+        assert_eq!(managers, vec![Manager::Npm]);
+    }
+
+    #[test]
+    fn a_nested_workspace_is_its_own_project_and_owns_its_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write(
+            tmp.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"gen\"]\n",
+        );
+        write(tmp.path(), "tools/gen/Cargo.toml", CARGO_PACKAGE);
+
+        assert_eq!(
+            project_roots(tmp.path()),
+            vec![tmp.path().to_path_buf(), tmp.path().join("tools")]
+        );
+    }
+
+    #[test]
+    fn a_crate_below_a_plain_package_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "Cargo.toml", CARGO_PACKAGE);
+        write(tmp.path(), "examples/demo/Cargo.toml", CARGO_PACKAGE);
+
+        assert_eq!(
+            project_roots(tmp.path()),
+            vec![tmp.path().to_path_buf(), tmp.path().join("examples/demo")]
+        );
+    }
+
+    const UV_WORKSPACE: &str = "[project]\nname = \"root\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/legacy\"]\n";
+    const PY_PROJECT: &str = "[project]\nname = \"lib\"\nversion = \"0.1.0\"\n";
+
+    #[test]
+    fn uv_workspace_members_belong_to_the_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pyproject.toml", UV_WORKSPACE);
+        write(tmp.path(), "uv.lock", "");
+        write(tmp.path(), "packages/lib/pyproject.toml", PY_PROJECT);
+
+        let projects = discover(tmp.path());
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].root, tmp.path());
+        assert_eq!(projects[0].managers[0].manager, Manager::Uv);
+        assert_eq!(
+            projects[0].managers[0].lockfile_path.as_deref(),
+            Some(tmp.path().join("uv.lock").as_path())
+        );
+    }
+
+    #[test]
+    fn a_python_project_the_uv_workspace_does_not_list_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pyproject.toml", UV_WORKSPACE);
+        write(tmp.path(), "uv.lock", "");
+        // Excluded by name, outside the member glob, and below a member.
+        write(tmp.path(), "packages/legacy/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "scripts/tool/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "packages/lib/pyproject.toml", PY_PROJECT);
+        write(
+            tmp.path(),
+            "packages/lib/vendored/pyproject.toml",
+            PY_PROJECT,
+        );
+
+        let projects = discover(tmp.path());
+        assert_eq!(
+            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
+            vec![
+                tmp.path().to_path_buf(),
+                tmp.path().join("packages/legacy"),
+                tmp.path().join("packages/lib/vendored"),
+                tmp.path().join("scripts/tool"),
+            ]
+        );
+        assert_eq!(projects[1].managers[0].manager, Manager::Pip);
+    }
+
+    #[test]
+    fn uv_member_globs_are_anchored_to_the_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(
+            tmp.path(),
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"./lib/\"]\n",
+        );
+        write(tmp.path(), "uv.lock", "");
+        write(tmp.path(), "lib/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "vendor-src/lib/pyproject.toml", PY_PROJECT);
+
+        assert_eq!(
+            project_roots(tmp.path()),
+            vec![tmp.path().to_path_buf(), tmp.path().join("vendor-src/lib")]
+        );
+    }
+
+    #[test]
+    fn a_uv_workspace_member_with_its_own_npm_config_is_audited_for_npm_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pyproject.toml", UV_WORKSPACE);
+        write(tmp.path(), "uv.lock", "");
+        write(tmp.path(), "packages/lib/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "packages/lib/uv.toml", "");
+        write(tmp.path(), "packages/lib/package.json", "{}");
+        write(tmp.path(), "packages/lib/.npmrc", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(projects.len(), 2);
+        let managers: Vec<Manager> = projects[1].managers.iter().map(|m| m.manager).collect();
+        assert_eq!(managers, vec![Manager::Npm]);
+    }
+
+    #[test]
+    fn a_uv_workspace_member_with_its_own_lockfile_stays_its_own_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pyproject.toml", UV_WORKSPACE);
+        write(tmp.path(), "uv.lock", "");
+        write(tmp.path(), "packages/lib/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "packages/lib/uv.lock", "");
+
+        let projects = discover(tmp.path());
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[1].root, tmp.path().join("packages/lib"));
+        assert_eq!(projects[1].managers[0].manager, Manager::Uv);
+    }
+
+    #[test]
+    fn a_uv_workspace_member_with_requirements_is_not_a_pip_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".git")).unwrap();
+        write(tmp.path(), "pyproject.toml", UV_WORKSPACE);
+        write(tmp.path(), "uv.lock", "");
+        write(tmp.path(), "packages/lib/pyproject.toml", PY_PROJECT);
+        write(tmp.path(), "packages/lib/requirements.txt", "requests\n");
+
+        assert_eq!(project_roots(tmp.path()), vec![tmp.path().to_path_buf()]);
     }
 
     #[test]
@@ -1385,36 +1814,6 @@ mod tests {
         assert_eq!(projects[1].managers[0].role, Role::Primary);
         assert_eq!(projects[2].managers[0].manager, Manager::Cargo);
         assert_eq!(projects[2].managers[0].role, Role::Primary);
-    }
-
-    #[test]
-    fn uv_workspace_members_are_separate_projects() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir(tmp.path().join(".git")).unwrap();
-        write(
-            tmp.path(),
-            "pyproject.toml",
-            "[project]\nname=\"root\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
-        );
-        write(tmp.path(), "uv.lock", "");
-        write(
-            tmp.path(),
-            "packages/lib/pyproject.toml",
-            "[project]\nname=\"lib\"\n",
-        );
-
-        let projects = discover(tmp.path());
-        assert_eq!(
-            projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(),
-            vec![tmp.path().to_path_buf(), tmp.path().join("packages/lib")]
-        );
-        assert_eq!(projects[0].managers[0].manager, Manager::Uv);
-        assert_eq!(
-            projects[0].managers[0].lockfile_path.as_deref(),
-            Some(tmp.path().join("uv.lock").as_path())
-        );
-        // The member has no uv.lock of its own, so it reads as a plain project.
-        assert_eq!(projects[1].managers[0].manager, Manager::Pip);
     }
 
     #[test]

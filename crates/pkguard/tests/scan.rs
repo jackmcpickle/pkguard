@@ -305,6 +305,173 @@ fn scan_fix_rewrites_npmrc_and_exits_zero_when_that_was_the_only_finding() {
     assert!(body.contains("ignore-scripts=true"), "{body}");
 }
 
+/// `scan .` from inside the tree: every project root is then relative to the
+/// working directory, which is how the CLI is normally run.
+fn scan_here_cmd(cwd: &Path, path_dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("pkguard").unwrap();
+    cmd.arg("scan")
+        .arg(".")
+        .current_dir(cwd)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_dir.display()))
+        .env("PKGUARD_CACHE_DIR", cwd.join(".cache"))
+        .env("NO_COLOR", "1");
+    cmd
+}
+
+#[test]
+fn scan_fix_from_a_relative_root_writes_inside_the_nested_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fixable_npm_repo(tmp.path());
+    let bin = fake_npm(tmp.path(), clean_npm());
+
+    scan_here_cmd(tmp.path(), &bin)
+        .arg("--fix")
+        .assert()
+        .code(0);
+
+    let body = fs::read_to_string(dir.join(".npmrc")).unwrap();
+    assert!(body.contains("ignore-scripts=true"), "{body}");
+    assert!(
+        !dir.join("app").exists(),
+        "--fix joined the project path onto itself"
+    );
+}
+
+/// A Cargo workspace with two members, as `cargo new` lays one out: the
+/// lockfile sits at the workspace root only.
+fn cargo_workspace(root: &Path) {
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+    for name in ["a", "b"] {
+        let member = root.join("crates").join(name);
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+    }
+}
+
+/// Every `config.toml` under `root`, relative to it, outside `.git`.
+fn cargo_configs(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, root: &Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if entry.file_name() != ".git" {
+                    walk(&path, root, found);
+                }
+            } else if entry.file_name() == "config.toml" {
+                found.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, root, &mut found);
+    found.sort();
+    found
+}
+
+#[test]
+fn scan_reports_a_cargo_workspace_as_one_project_covered_by_the_root_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    cargo_workspace(tmp.path());
+
+    let stdout = stdout_of(
+        &scan_here_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .assert()
+            .code(1),
+    );
+    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(!stdout.contains("lockfile.missing"), "stdout was: {stdout}");
+}
+
+#[test]
+fn scan_from_a_relative_root_folds_a_member_that_names_its_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    cargo_workspace(tmp.path());
+    fs::write(
+        tmp.path().join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nworkspace = \"../..\"\n",
+    )
+    .unwrap();
+
+    let stdout = stdout_of(
+        &scan_here_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .assert()
+            .code(1),
+    );
+    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(!stdout.contains("lockfile.missing"), "stdout was: {stdout}");
+}
+
+#[test]
+fn scan_fix_writes_one_cargo_config_at_the_workspace_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    cargo_workspace(tmp.path());
+
+    let stdout = stdout_of(
+        &scan_here_cmd(tmp.path(), tmp.path())
+            .args(["--no-audit", "--fix"])
+            .assert()
+            .code(0),
+    );
+    assert_eq!(
+        cargo_configs(tmp.path()),
+        vec![std::path::PathBuf::from(".cargo/config.toml")]
+    );
+    assert!(stdout.contains("1 setting fixed"), "stdout was: {stdout}");
+}
+
+#[test]
+fn scan_fix_dry_run_creates_no_cargo_config_in_a_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    cargo_workspace(tmp.path());
+
+    scan_here_cmd(tmp.path(), tmp.path())
+        .args(["--no-audit", "--fix", "--dry-run"])
+        .assert()
+        .code(1);
+    assert_eq!(cargo_configs(tmp.path()), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn scan_reports_a_uv_workspace_as_one_uv_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join(".git")).unwrap();
+    fs::write(
+        tmp.path().join("pyproject.toml"),
+        "[project]\nname = \"root\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("uv.lock"), "version = 1\n").unwrap();
+    let member = tmp.path().join("packages/lib");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(
+        member.join("pyproject.toml"),
+        "[project]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let stdout = stdout_of(
+        &scan_here_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .assert()
+            .code(1),
+    );
+    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(!stdout.contains("python.not-uv"), "stdout was: {stdout}");
+}
+
 #[test]
 fn scan_without_fix_leaves_npmrc_byte_identical() {
     let tmp = tempfile::tempdir().unwrap();
@@ -431,6 +598,8 @@ fn scan_fix_on_dirty_git_writes_nothing_and_names_force() {
     assert_eq!(fs::read(&npmrc).unwrap(), before);
     let out = format!("{}{}", stdout_of(&assert), stderr_of(&assert));
     assert!(out.contains("--force"), "output was: {out}");
+    // Nothing was written, so nothing is claimed as fixed.
+    assert!(!out.contains("fixed"), "output was: {out}");
 }
 
 const MAVEN_POM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
