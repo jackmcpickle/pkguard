@@ -31,7 +31,7 @@ flowchart TD
   preflight -->|found| live
 ```
 
-Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, maven, Gradle, SwiftPM, and CocoaPods roots (a Maven reactor's modules belong to the root `pom.xml`, and a Gradle build's subprojects belong to its root); Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
+Discovery streams results as it walks: projects are audited concurrently while the walk is still running. It detects npm, pnpm, yarn Berry, bun, uv, cargo, bundler, composer, maven, Gradle, SwiftPM, and CocoaPods roots (a Maven reactor's modules belong to the root `pom.xml`, a Gradle build's subprojects belong to its root, and Cargo and uv workspace members belong to the workspace root, whose lockfile and config cover them); Yarn v1 and Poetry, pip, or Pipenv projects get flagged rather than a live audit.
 
 A missing binary does not skip settings. You still get the file findings plus a `pm.missing-binary` warning. Only that manager's live audit command is skipped.
 
