@@ -1,7 +1,7 @@
 //! Plan and apply settings fixes. Reads and writes config files; never
 //! touches lockfiles or package versions.
 
-use crate::discover::Project;
+use crate::discover::{normalize, Project};
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
 use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue};
@@ -10,7 +10,7 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -159,10 +159,12 @@ pub async fn apply_fixes(
     }
     if let Some(dirty) = dirty_git_root(project, runner).await {
         if !force {
+            // `changes` is what was carried out, and nothing was: a refused
+            // plan must not read as fixed. `--dry-run` is the preview.
             return ApplyResult {
                 written: Vec::new(),
                 skipped: plan.skipped.clone(),
-                changes: plan.changes.clone(),
+                changes: Vec::new(),
                 blocked: Some(Blocked::DirtyGit(dirty)),
             };
         }
@@ -247,18 +249,25 @@ fn write_inside_root(file: &Path, body: &str, root: &Path) -> Result<(), SkipRea
 
 /// Lexical path of `file` beneath `root`, or `None` when it is not beneath it.
 /// Containment is re-checked by `cap-std` on every component during the write;
-/// this only turns the planned absolute path into something root-relative.
+/// this only turns the planned path into something root-relative.
 fn relative_to_root(file: &Path, root: &Path) -> Option<PathBuf> {
-    let absolute = if file.is_absolute() {
-        normalize(file)
-    } else {
-        normalize(&root.join(file))
-    };
-    let relative = absolute.strip_prefix(normalize(root)).ok()?;
+    let absolute = lexical_absolute(file)?;
+    let relative = absolute.strip_prefix(lexical_absolute(root)?).ok()?;
     if relative.as_os_str().is_empty() {
         return None;
     }
     Some(relative.to_path_buf())
+}
+
+/// `path` made absolute and stripped of `.` and `..`, without touching the
+/// filesystem.
+///
+/// A fix path and a project root are both written the way the scan root was
+/// given, so under `scan .` both are relative to the working directory. Each
+/// is resolved against that directory on its own: joining one onto the other
+/// would count the project's path twice.
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path).ok().map(|path| normalize(&path))
 }
 
 /// Claim an unused temp name next to `relative` with `create_new`, so an
@@ -307,16 +316,14 @@ fn is_forbidden_write(file: &Path, root: &Path) -> bool {
     if file.as_os_str() == "~/.npmrc" || file.starts_with("~") {
         return true;
     }
-    let absolute = if file.is_absolute() {
-        file.to_path_buf()
-    } else {
-        root.join(file)
+    let (Some(absolute), Some(lexical_root)) = (lexical_absolute(file), lexical_absolute(root))
+    else {
+        return true;
     };
-    let lexical_root = normalize(root);
-    if !is_inside(&normalize(&absolute), &lexical_root) {
+    if !is_inside(&absolute, &lexical_root) {
         return true;
     }
-    match (resolve_path(&absolute), resolve_path(root)) {
+    match (resolve_path(&absolute), resolve_path(&lexical_root)) {
         (Some(file), Some(resolved_root)) => !is_inside(&file, &resolved_root),
         _ => true,
     }
@@ -379,20 +386,6 @@ fn resolve_path_inner(path: &Path, depth: u8) -> Option<PathBuf> {
 
 fn is_inside(file: &Path, root: &Path) -> bool {
     file == root || file.starts_with(root)
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 fn changes_for(
@@ -545,6 +538,44 @@ mod tests {
                 stderr: String::new(),
             },
         )
+    }
+
+    #[test]
+    fn a_relative_fix_path_is_measured_from_the_working_directory_not_the_root() {
+        let cases = [
+            ("crates/b/.npmrc", "crates/b", Some(".npmrc")),
+            (
+                "./crates/b/.cargo/config.toml",
+                "./crates/b",
+                Some(".cargo/config.toml"),
+            ),
+            ("./.npmrc", ".", Some(".npmrc")),
+            ("crates/b/../c/.npmrc", "crates/b", None),
+            ("crates/b", "crates/b", None),
+        ];
+        for (file, root, expected) in cases {
+            assert_eq!(
+                relative_to_root(Path::new(file), Path::new(root)),
+                expected.map(PathBuf::from),
+                "{file} under {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_fix_path_escaping_a_relative_root_is_forbidden() {
+        assert!(is_forbidden_write(
+            Path::new("crates/b/../c/.npmrc"),
+            Path::new("crates/b")
+        ));
+        assert!(is_forbidden_write(
+            Path::new(".npmrc"),
+            Path::new("crates/b")
+        ));
+        assert!(!is_forbidden_write(
+            Path::new("crates/b/.npmrc"),
+            Path::new("crates/b")
+        ));
     }
 
     #[test]
@@ -889,7 +920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dirty_git_root_blocks_writes_but_keeps_the_change_rows() {
+    async fn dirty_git_root_blocks_writes_and_reports_no_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join(".npmrc"), "ignore-scripts=false\n").unwrap();
@@ -909,7 +940,7 @@ mod tests {
         .await;
         assert_eq!(result.blocked, Some(Blocked::DirtyGit(root.to_path_buf())));
         assert_eq!(result.written, Vec::<PathBuf>::new());
-        assert_eq!(result.changes, plan.changes);
+        assert_eq!(result.changes, Vec::<PlannedChange>::new());
         assert_eq!(
             fs::read_to_string(root.join(".npmrc")).unwrap(),
             "ignore-scripts=false\n"
