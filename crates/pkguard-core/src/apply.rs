@@ -5,7 +5,7 @@ use crate::child_env::CommandEnv;
 use crate::discover::{lexical_absolute, normalize, Project};
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
-use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue};
+use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue, SettingsFix};
 use crate::format::{self, EditError};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
@@ -120,6 +120,14 @@ pub fn plan_fixes(project: &Project, findings: &[Finding]) -> FixPlan {
         changes,
         skipped,
     }
+}
+
+/// What `fix` would change, against the file as it is now. For showing a fix
+/// next to its finding; nothing is written.
+#[must_use]
+pub fn preview_fix(project_root: &Path, fix: &SettingsFix) -> Vec<PlannedChange> {
+    let raw = std::fs::read_to_string(&fix.file).unwrap_or_default();
+    changes_for(project_root, &fix.file, fix.format, &raw, &fix.edits)
 }
 
 /// Whether to carry the plan out or only report it.

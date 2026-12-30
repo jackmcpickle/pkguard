@@ -51,7 +51,7 @@ pub struct ScanArgs {
     pub jobs: Option<usize>,
 
     /// Output format
-    #[arg(long, value_enum, default_value_t = Format::Human)]
+    #[arg(long, value_enum, default_value_t = Format::Table)]
     pub format: Format,
 
     /// Ignore cached advisory results for this run and re-fetch
@@ -92,6 +92,8 @@ pub enum PresetArg {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    Human,
+    // `human` named the text format this replaced.
+    #[value(alias = "human")]
+    Table,
     Json,
 }

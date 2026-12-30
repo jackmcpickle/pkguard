@@ -106,16 +106,22 @@ pkguard init --force               # overwrite an existing file
 pkguard scan [path]                # read-only audit, defaults to the current directory
 pkguard audit [path]               # alias for scan
 pkguard scan . --preset strict     # relaxed | standard | strict
-pkguard scan . --format json       # machine-readable output (schemaVersion 2)
+pkguard scan . --format json       # one JSON document (schemaVersion 2)
 pkguard scan . --jobs 4            # max concurrent audits (default: min(cpus*2, 16))
 pkguard scan . --refresh           # ignore cached advisory results, re-fetch
 pkguard scan . --no-cache          # disable the advisory cache entirely
-pkguard scan . -q                  # suppress progress output
+pkguard scan . -q                  # suppress the progress spinner
 pkguard scan . --no-audit          # skip live package-manager audits
 pkguard scan . --fix               # write the safe settings
 pkguard scan . --fix --dry-run     # show the writes, change nothing
 pkguard scan . --fix --force       # write even if git is dirty
 ```
+
+### Output
+
+The default is tables: every project and its result, then advice, then the findings that block the run, then what `--fix` changed. On a terminal they wrap to its width (`COLUMNS` overrides it). Piped, each finding stays on one line, so it can be searched with `grep`.
+
+`--format json` prints the same facts as one document, compact when piped. `summary` has the counts. Each finding has `blocking`, which says whether it fails the run under the project's preset, and `changes`, which lists what `--fix` would set. `applied.dryRun` says whether a fix run wrote anything.
 
 `--force` and `--dry-run` require `--fix`. `--fix` does not change exit-code rules: leftover findings still exit `1`.
 

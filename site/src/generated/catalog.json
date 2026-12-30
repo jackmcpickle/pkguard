@@ -41,7 +41,7 @@
           "names": [
             "--format"
           ],
-          "value": "human|json",
+          "value": "table|json",
           "description": "Output format"
         },
         {

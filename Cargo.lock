@@ -685,6 +685,7 @@ dependencies = [
  "anstyle",
  "assert_cmd",
  "clap",
+ "console",
  "directories",
  "indicatif",
  "insta",
@@ -694,6 +695,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width",
 ]
 
 [[package]]

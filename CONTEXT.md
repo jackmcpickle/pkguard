@@ -98,8 +98,12 @@ results appear as they are ready, not batched at the end.
 **Project report** — one finished project, as the output formats consume it.
 _Defined in_: `crates/pkguard/src/report.rs`
 
-**Reporter** — an output format. Two exist: human (streams a block per project)
-and JSON (accumulates one document). Both read the same project report.
+**Blocking** — a finding that fails the run under its project's preset. The rest
+are **advice**. Decided once, in the project report.
+_Defined in_: `crates/pkguard/src/report.rs`
+
+**Reporter** — an output format. Two exist: table (the default) and JSON. Both
+read the same project report and print one document at the end.
 
 ## Seams
 

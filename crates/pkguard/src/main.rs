@@ -5,6 +5,7 @@ mod paths;
 mod render;
 mod report;
 mod scan;
+mod table;
 
 use clap::Parser;
 

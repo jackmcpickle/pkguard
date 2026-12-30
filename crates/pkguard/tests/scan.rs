@@ -12,6 +12,23 @@ fn npm_repo(root: &Path, name: &str) {
     fs::write(dir.join("package-lock.json"), format!("lock-{name}")).unwrap();
 }
 
+/// `human` was the name of the old text format. Scripts that pass it get the
+/// table rather than an error.
+#[test]
+fn human_is_still_accepted_as_a_name_for_the_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    npm_repo(tmp.path(), "app");
+    let bin = fake_npm(tmp.path(), NPM_HIGH);
+    let run = |args: &[&str]| {
+        let assert = scan_cmd(tmp.path(), &bin).args(args).assert().code(1);
+        String::from_utf8_lossy(&assert.get_output().stdout).into_owned()
+    };
+    let default = run(&[]);
+    assert!(default.contains("┌"), "{default}");
+    assert_eq!(default, run(&["--format", "table"]));
+    assert_eq!(default, run(&["--format", "human"]));
+}
+
 /// Installs a fake `npm` that prints the given audit JSON, returns the PATH dir.
 fn fake_npm(root: &Path, audit_json: &str) -> std::path::PathBuf {
     let bin = root.join("fakebin");
@@ -390,7 +407,7 @@ fn scan_reports_a_cargo_workspace_as_one_project_covered_by_the_root_lockfile() 
             .assert()
             .code(1),
     );
-    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(stdout.contains("  1 project, "), "stdout was: {stdout}");
     assert!(!stdout.contains("lockfile.missing"), "stdout was: {stdout}");
 }
 
@@ -410,7 +427,7 @@ fn scan_from_a_relative_root_folds_a_member_that_names_its_workspace() {
             .assert()
             .code(1),
     );
-    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(stdout.contains("  1 project, "), "stdout was: {stdout}");
     assert!(!stdout.contains("lockfile.missing"), "stdout was: {stdout}");
 }
 
@@ -429,7 +446,10 @@ fn scan_fix_writes_one_cargo_config_at_the_workspace_root() {
         cargo_configs(tmp.path()),
         vec![std::path::PathBuf::from(".cargo/config.toml")]
     );
-    assert!(stdout.contains("1 setting fixed"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("Changes written (1)"),
+        "stdout was: {stdout}"
+    );
 }
 
 #[test]
@@ -468,7 +488,7 @@ fn scan_reports_a_uv_workspace_as_one_uv_project() {
             .assert()
             .code(1),
     );
-    assert!(stdout.contains("1 project "), "stdout was: {stdout}");
+    assert!(stdout.contains("  1 project, "), "stdout was: {stdout}");
     assert!(!stdout.contains("python.not-uv"), "stdout was: {stdout}");
 }
 
@@ -500,8 +520,11 @@ fn scan_fix_dry_run_prints_changes_and_writes_nothing() {
             .code(1),
     );
     assert_eq!(fs::read(&npmrc).unwrap(), before);
-    assert!(stdout.contains("fixed"), "stdout was: {stdout}");
-    assert!(stdout.contains("->"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("Planned changes, nothing written"),
+        "stdout was: {stdout}"
+    );
+    assert!(!stdout.contains("Changes written"), "stdout was: {stdout}");
 }
 
 #[test]
@@ -550,7 +573,7 @@ fn scan_no_audit_exits_zero_and_marks_audits_skipped() {
             .assert()
             .code(0),
     );
-    assert!(stdout.contains("audits skipped"), "stdout was: {stdout}");
+    assert!(stdout.contains("not run"), "stdout was: {stdout}");
 }
 
 #[test]
@@ -599,7 +622,7 @@ fn scan_fix_on_dirty_git_writes_nothing_and_names_force() {
     let out = format!("{}{}", stdout_of(&assert), stderr_of(&assert));
     assert!(out.contains("--force"), "output was: {out}");
     // Nothing was written, so nothing is claimed as fixed.
-    assert!(!out.contains("fixed"), "output was: {out}");
+    assert!(!out.contains("Changes written"), "output was: {out}");
 }
 
 const MAVEN_POM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>

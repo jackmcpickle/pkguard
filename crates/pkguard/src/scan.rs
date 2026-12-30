@@ -1,6 +1,6 @@
 use crate::cli::{Format, PresetArg, ScanArgs};
-use crate::render::printable;
-use crate::report::{HumanReporter, JsonReporter, ProjectReport, Reporter};
+use crate::render::{printable, RenderOptions};
+use crate::report::{JsonReporter, ProjectReport, Reporter, TableReporter};
 use pkguard_core::apply::Blocked;
 use pkguard_core::exec::TokioRunner;
 use pkguard_core::pipeline::{scan, AuditEvent, ScanOptions};
@@ -35,6 +35,22 @@ fn color_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
 }
 
+/// `COLUMNS` wins, so a width can be asked for. Output that is not a terminal
+/// is not wrapped.
+fn terminal_width(terminal: bool) -> Option<usize> {
+    if !terminal {
+        return None;
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|columns| columns.parse().ok())
+        .or_else(|| {
+            console::Term::stdout()
+                .size_checked()
+                .map(|(_, w)| w.into())
+        })
+}
+
 #[expect(
     clippy::future_not_send,
     reason = "holds a Box<dyn Reporter> across an await; awaited directly from \
@@ -55,9 +71,11 @@ pub async fn run(args: ScanArgs) -> i32 {
         dry_run: args.dry_run,
     };
 
+    let scan_root = root.clone();
     let mut rx = scan(root, Arc::new(TokioRunner), opts);
-    let human = args.format == Format::Human;
-    let show_progress = human && !args.quiet && std::io::stdout().is_terminal();
+    let terminal = std::io::stdout().is_terminal();
+    let table = args.format == Format::Table;
+    let show_progress = table && !args.quiet && terminal;
 
     let progress = if show_progress {
         let bar = indicatif::ProgressBar::new_spinner();
@@ -68,10 +86,14 @@ pub async fn run(args: ScanArgs) -> i32 {
         None
     };
 
-    let mut reporter: Box<dyn Reporter> = if human {
-        Box::new(HumanReporter::new(color_enabled(), args.no_audit))
+    let mut reporter: Box<dyn Reporter> = if table {
+        Box::new(TableReporter::new(RenderOptions {
+            color: color_enabled(),
+            width: terminal_width(terminal),
+            scan_root,
+        }))
     } else {
-        Box::new(JsonReporter::new())
+        Box::new(JsonReporter::new(terminal))
     };
     let mut discovered = 0usize;
     let mut finished = 0usize;
@@ -101,23 +123,21 @@ pub async fn run(args: ScanArgs) -> i32 {
                         eprintln!("refusing to write: dirty git tree (use --force)");
                     }
                 }
-                let report = ProjectReport {
-                    root,
-                    findings,
-                    managers,
-                    incomplete,
-                    preset,
-                    config_sources,
-                    applied,
-                };
-                if let Some(text) = reporter.project(&report) {
-                    if let Some(bar) = &progress {
-                        bar.suspend(|| print!("{text}"));
-                        bar.set_message(format!("auditing {finished}/{discovered} projects"));
-                    } else {
-                        print!("{text}");
-                    }
+                if let Some(bar) = &progress {
+                    bar.set_message(format!("auditing {finished}/{discovered} projects"));
                 }
+                reporter.project(ProjectReport {
+                    applied,
+                    dry_run: args.dry_run,
+                    ..ProjectReport::new(
+                        root,
+                        findings,
+                        managers,
+                        incomplete,
+                        preset,
+                        config_sources,
+                    )
+                });
             }
             AuditEvent::ConfigInvalid { path, message } => {
                 eprintln!(
