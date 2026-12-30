@@ -46,6 +46,15 @@ fn int_prefix(part: &str) -> Option<i64> {
     }
 }
 
+/// A file name nobody can create ahead of time, for "read no config".
+pub(crate) fn unguessable_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nonce = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!(".pkguard-no-config-{nonce:016x}")
+}
+
 impl PackageManagerPin {
     pub fn parse(field: &str) -> Option<Self> {
         let at = field.find('@')?;
@@ -194,9 +203,21 @@ impl Manager {
             Self::Yarn => Some(vec!["yarn", "npm", "audit", "--json"]),
             Self::Bun => Some(vec!["bun", "audit", "--json"]),
             Self::Uv => Some(vec!["uv", "audit", "--output-format", "json", "--frozen"]),
-            Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
+            // Not `cargo audit`: a repo's `.cargo/config.toml` can alias
+            // `audit` to `run`, and its `rust-toolchain.toml` can point the
+            // rustup `cargo` proxy at a toolchain inside the repo.
+            Self::Cargo => Some(vec!["cargo-audit", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
-            Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
+            // Plugins are code from the repo's own `vendor/` directory.
+            Self::Composer => Some(vec![
+                "composer",
+                "audit",
+                "--format",
+                "json",
+                "--locked",
+                "--no-plugins",
+                "--no-scripts",
+            ]),
             // Maven has no audit command. osv-scanner v2 reads `pom.xml`
             // directly and resolves the transitive graph itself; `-L` scans
             // exactly that manifest, where `-r .` would also pick up every
@@ -235,6 +256,76 @@ impl Manager {
             ]),
             Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
         }
+    }
+
+    /// True when the audit runs in a directory pkguard makes, holding the
+    /// lockfile and little else, instead of in the repo (`advisories/stage.rs`).
+    #[must_use]
+    pub const fn audit_is_staged(self) -> bool {
+        matches!(
+            self,
+            Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun | Self::Cargo
+        )
+    }
+
+    /// Environment that keeps this manager away from config it should not act
+    /// on, for the audit and for the version probe.
+    ///
+    /// - yarn reads `.yarnrc.yml` from the working directory, every directory
+    ///   above it, and home. Naming a file that does not exist turns all of
+    ///   them off, along with the `yarnPath` and `plugins` they can hold.
+    /// - Corepack reads `.corepack.env`, which can let `packageManager` name a
+    ///   script to download and run.
+    /// - composer runs `git` in the repo to guess the root version, and a
+    ///   copied `.git/config` can name programs for git to run.
+    #[must_use]
+    pub fn isolation_env(self) -> Vec<(String, String)> {
+        let fixed = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        match self {
+            Self::Npm | Self::Pnpm | Self::Bun => fixed(&[("COREPACK_ENV_FILE", "0")]),
+            Self::Composer => fixed(&[("COMPOSER_ROOT_VERSION", "1.0.0")]),
+            Self::Yarn => vec![
+                ("YARN_RC_FILENAME".to_string(), unguessable_name()),
+                ("COREPACK_ENV_FILE".to_string(), "0".to_string()),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Files besides the lockfile that change what the audit reports: which
+    /// registry it asks and which advisories it leaves out. Part of the advisory
+    /// cache key, along with `config_names`. Not needed for a staged audit,
+    /// whose key is what was staged.
+    #[must_use]
+    pub const fn audit_input_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Bundler => &[".bundler-audit.yml"],
+            Self::Maven | Self::Gradle | Self::SwiftPm => &["osv-scanner.toml"],
+            Self::Npm
+            | Self::Pnpm
+            | Self::Yarn
+            | Self::Bun
+            | Self::Cargo
+            | Self::Uv
+            | Self::Composer
+            | Self::Cocoapods
+            | Self::Poetry
+            | Self::Pip
+            | Self::Pipenv => &[],
+        }
+    }
+
+    /// False when one lockfile does not stand for everything the audit reads.
+    /// The Gradle audit walks the whole build, where each subproject can have a
+    /// lockfile and scanner config of its own.
+    #[must_use]
+    pub const fn audit_is_cacheable(self) -> bool {
+        !matches!(self, Self::Gradle)
     }
 
     /// True when `audit_argv` ends in a flag that takes the detected lockfile
@@ -312,12 +403,14 @@ impl Manager {
     /// Gradle project into an exit-2 run; a Swift package with only local
     /// dependencies never gets a `Package.resolved` at all.
     ///
+    /// The lockfile is all a staged audit has to go on.
+    ///
     /// Every manager that `audit_appends_lockfile` is one of these: there is
     /// no path to append without a lockfile. Maven is not: osv-scanner reads
     /// its `pom.xml` directly.
     #[must_use]
     pub const fn audit_requires_lockfile(self) -> bool {
-        matches!(self, Self::Gradle | Self::SwiftPm)
+        self.audit_is_staged() || matches!(self, Self::Gradle | Self::SwiftPm)
     }
 
     /// True when the audit is osv-scanner, whose exit status 128 means "no
@@ -640,7 +733,7 @@ mod tests {
         assert_eq!(Manager::Gradle.write_target(Path::new("/p")), None);
         assert!(Manager::Gradle.audit_requires_lockfile());
         assert!(!Manager::Gradle.audit_appends_lockfile());
-        assert!(!Manager::Npm.audit_requires_lockfile());
+        assert!(!Manager::Maven.audit_requires_lockfile());
         assert!(Manager::Gradle.ported());
         assert_eq!(
             Manager::Gradle.lockfile_required_message().unwrap(),
@@ -697,14 +790,22 @@ mod tests {
                 Manager::Uv,
                 vec!["uv", "audit", "--output-format", "json", "--frozen"],
             ),
-            (Manager::Cargo, vec!["cargo", "audit", "--json"]),
+            (Manager::Cargo, vec!["cargo-audit", "audit", "--json"]),
             (
                 Manager::Bundler,
                 vec!["bundle-audit", "check", "--format", "json"],
             ),
             (
                 Manager::Composer,
-                vec!["composer", "audit", "--format", "json", "--locked"],
+                vec![
+                    "composer",
+                    "audit",
+                    "--format",
+                    "json",
+                    "--locked",
+                    "--no-plugins",
+                    "--no-scripts",
+                ],
             ),
             (
                 Manager::Maven,

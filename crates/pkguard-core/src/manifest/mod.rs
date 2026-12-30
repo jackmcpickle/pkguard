@@ -8,6 +8,7 @@
 //! them can miss a dynamically built dependency, but it cannot crash a scan.
 
 pub mod cocoapods;
+pub mod gemfile;
 pub mod swiftpm;
 
 /// A URL fetched without transport security. `git://` is the unauthenticated

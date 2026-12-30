@@ -1,6 +1,7 @@
 //! Plan and apply settings fixes. Reads and writes config files; never
 //! touches lockfiles or package versions.
 
+use crate::child_env::CommandEnv;
 use crate::discover::{lexical_absolute, normalize, Project};
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
@@ -293,17 +294,75 @@ fn create_temp_sibling(dir: &Dir, relative: &Path) -> Option<PathBuf> {
 
 const TEMP_ATTEMPTS: u8 = 16;
 
+pub(crate) const GIT_FILTERS: [&str; 6] = [
+    "git",
+    "config",
+    "--includes",
+    "--name-only",
+    "--get-regexp",
+    r"^filter\.",
+];
+
+/// Submodules bring a `.git/config` of their own, so they are not entered.
+pub(crate) const GIT_STATUS: [&str; 4] =
+    ["git", "status", "--porcelain", "--ignore-submodules=all"];
+
+/// Settings that keep `git status` from running a program a copied `.git`
+/// brings: hooks, the fsmonitor, the filters that clean a modified file, and
+/// the transport a partial clone fetches missing objects with. Passed through the environment because a filter's name can
+/// hold any character. A file under a real filter, such as Git LFS, may then
+/// look modified; that only asks for `--force`.
+fn git_env(filters: &str) -> CommandEnv {
+    let mut settings = vec![
+        ("core.fsmonitor".to_string(), "false"),
+        ("core.hooksPath".to_string(), "/dev/null"),
+    ];
+    for line in filters.lines() {
+        if let Some((filter, _)) = line.rsplit_once('.') {
+            settings.push((format!("{filter}.clean"), ""));
+            settings.push((format!("{filter}.process"), ""));
+            settings.push((format!("{filter}.required"), "false"));
+        }
+    }
+    let mut set = vec![
+        ("GIT_CONFIG_COUNT".to_string(), settings.len().to_string()),
+        ("LC_ALL".to_string(), "C".to_string()),
+        ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+        ("GIT_NO_LAZY_FETCH".to_string(), "1".to_string()),
+        // The same for a git too old to know the line above.
+        ("GIT_ALLOW_PROTOCOL".to_string(), "none".to_string()),
+    ];
+    for (index, (key, value)) in settings.into_iter().enumerate() {
+        set.push((format!("GIT_CONFIG_KEY_{index}"), key));
+        set.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
+    }
+    CommandEnv {
+        set,
+        ..CommandEnv::default()
+    }
+}
+
 async fn dirty_git_root(project: &Project, runner: &dyn CommandRunner) -> Option<PathBuf> {
     let root = project.git_root.as_deref()?;
-    let output = runner
-        .run(&["git".into(), "status".into(), "--porcelain".into()], root)
+    // No git, so nothing to ask.
+    let filters = runner
+        .run(&GIT_FILTERS.map(String::from), root)
         .await
         .ok()?;
-    if output.code == 0 && !output.stdout.trim().is_empty() {
-        Some(root.to_path_buf())
-    } else {
-        None
+    // 1 is "none configured". Anything else means the filters are unknown, and
+    // so is what `git status` would run: ask for `--force` instead.
+    if filters.code > 1 || filters.code < 0 {
+        return Some(root.to_path_buf());
     }
+    let env = git_env(&filters.stdout);
+    let output = runner
+        .run_with_env(&GIT_STATUS.map(String::from), &env, root)
+        .await
+        .ok()?;
+    // A status that failed in a real repo says nothing about the tree, so it
+    // is not clean. A stray `.git` that is no repo has nothing to lose.
+    let failed = output.code != 0 && !output.stderr.contains("not a git repository");
+    (failed || !output.stdout.trim().is_empty()).then(|| root.to_path_buf())
 }
 
 fn is_forbidden_write(file: &Path, root: &Path) -> bool {
@@ -524,14 +583,23 @@ mod tests {
     }
 
     fn dirty_runner() -> CannedRunner {
-        CannedRunner::new().with(
-            &["git", "status", "--porcelain"],
-            CommandOutput {
-                code: 0,
-                stdout: " M .npmrc\n".into(),
-                stderr: String::new(),
-            },
-        )
+        CannedRunner::new()
+            .with(
+                &GIT_FILTERS,
+                CommandOutput {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            )
+            .with(
+                &GIT_STATUS,
+                CommandOutput {
+                    code: 0,
+                    stdout: " M .npmrc\n".into(),
+                    stderr: String::new(),
+                },
+            )
     }
 
     #[test]
@@ -1269,5 +1337,22 @@ mod tests {
         assert_eq!(SkipReason::Forbidden.as_str(), "forbidden");
         assert_eq!(SkipReason::Unparseable.as_str(), "unparseable");
         assert_eq!(SkipReason::WriteFailed.as_str(), "write failed");
+    }
+
+    #[test]
+    fn every_configured_filter_is_switched_off() {
+        let env = git_env("filter.lfs.clean\nfilter.a=b.c.process\n").set;
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(pairs[0], ("GIT_CONFIG_COUNT", "8"));
+        assert!(pairs.contains(&("GIT_CONFIG_KEY_0", "core.fsmonitor")));
+        for key in [
+            "filter.lfs.clean",
+            "filter.lfs.process",
+            "filter.a=b.c.clean",
+            "filter.a=b.c.process",
+        ] {
+            let at = pairs.iter().position(|(_, value)| *value == key).unwrap();
+            assert_eq!(pairs[at + 1].1, "", "{key}");
+        }
     }
 }

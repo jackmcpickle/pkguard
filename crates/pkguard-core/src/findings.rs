@@ -88,15 +88,19 @@ pub mod codes {
     ///
     /// Advisory findings additionally use their upstream advisory id as the
     /// code.
-    pub const STATIC_FINDING_CODES: [&str; 53] = [
+    pub const STATIC_FINDING_CODES: [&str; 58] = [
         "advisory.abandoned",
         "advisory.unknown",
+        "advisory.yanked",
         "agentic.cache-disabled",
         "audit.blocking-disabled",
         "audit.disabled",
+        "audit.exceptions",
         "audit.malware-disabled",
         "cache.path-committed",
+        "config.invalid",
         "integrity.checksum-relaxed",
+        "integrity.fingerprint-relaxed",
         "integrity.hardened-mode",
         "integrity.strict-ssl",
         "integrity.verification-missing",
@@ -121,6 +125,7 @@ pub mod codes {
         "pm.unsupported",
         "pm.wrapper-insecure",
         "pm.wrapper-unverified",
+        "provenance.exclude-all",
         "provenance.ignore-after",
         "provenance.no-downgrade",
         "python.not-uv",
@@ -173,12 +178,16 @@ mod tests {
         let expected = [
             "advisory.abandoned",
             "advisory.unknown",
+            "advisory.yanked",
             "agentic.cache-disabled",
             "audit.blocking-disabled",
             "audit.disabled",
+            "audit.exceptions",
             "audit.malware-disabled",
             "cache.path-committed",
+            "config.invalid",
             "integrity.checksum-relaxed",
+            "integrity.fingerprint-relaxed",
             "integrity.hardened-mode",
             "integrity.strict-ssl",
             "integrity.verification-missing",
@@ -203,6 +212,7 @@ mod tests {
             "pm.unsupported",
             "pm.wrapper-insecure",
             "pm.wrapper-unverified",
+            "provenance.exclude-all",
             "provenance.ignore-after",
             "provenance.no-downgrade",
             "python.not-uv",

@@ -21,6 +21,7 @@ const exampleConfig = `preset = "standard"          # relaxed | standard | stric
 managers = ["npm", "cargo"]  # limit which managers are audited
 jobs = 8
 audit = true                 # set false to skip live package-manager audits
+exclude = ["tests/fixtures/"]  # projects to leave out, as .gitignore patterns
 
 [policy]                     # overrides the preset's defaults
 ignore_scripts = true
@@ -71,7 +72,7 @@ audit_level = "critical"`;
     />
     <SectionHeading id="example">Example</SectionHeading>
     <DocsBody>
-        Every key the binary accepts. Advisory results are cached by lockfile digest
+        Every key the binary accepts. Advisory results are cached per project
         in the platform cache dir; override the location with
         <code class="font-mono text-ink">{CACHE_ENV_VAR}</code>.
     </DocsBody>

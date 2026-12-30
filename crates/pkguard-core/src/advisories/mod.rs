@@ -2,10 +2,12 @@
 // parser is chosen, and reaching one directly bypasses that choice. A caller
 // outside the crate wants `run_manager_advisories`.
 pub(crate) mod parse;
+pub(crate) mod stage;
 
-use crate::cache::{lockfile_digest, AdvisoryCache};
+use crate::cache::{audit_key, repo_audit_key, AdvisoryCache};
+use crate::child_env::CommandEnv;
 use crate::discover::DetectedManager;
-use crate::exec::CommandRunner;
+use crate::exec::{CommandOutput, CommandRunner};
 use crate::findings::Finding;
 use crate::manager::Manager;
 use std::path::Path;
@@ -27,6 +29,9 @@ pub enum AdvisoryError {
     /// The audit could not produce a trustworthy result; the run exits 2.
     #[error("advisory audit incomplete")]
     Incomplete,
+    /// The tool on `PATH` cannot run this audit; names the one that can.
+    #[error("{0} not found on PATH")]
+    WrongTool(&'static str),
 }
 
 fn parse_output(
@@ -71,6 +76,15 @@ fn parse_output(
             parse::osv::parse_osv_scanner(stdout, file_path, manager)
                 .map_err(|_| AdvisoryError::Incomplete)
         }
+        // Composer's top-level `advisories` object looks like npm v6's, but it
+        // is keyed by package. The npm parser would read each package as one
+        // unidentified advisory and hide everything filed under it.
+        Manager::Composer => {
+            let parsed =
+                parse::generic::parse_stdout(stdout).map_err(|_| AdvisoryError::Incomplete)?;
+            parse::generic::parse_value(parsed, file_path, manager)
+                .map_err(|_| AdvisoryError::Incomplete)
+        }
         // No audit command (see `Manager::audit_argv`), so nothing to parse.
         Manager::Poetry | Manager::Pip | Manager::Pipenv | Manager::Cocoapods => Ok(Vec::new()),
         other => {
@@ -101,6 +115,54 @@ fn lockfile_arg(path: &Path) -> String {
     }
 }
 
+/// The findings in a finished audit.
+///
+/// npm and pnpm describe a registry that is down, or that wants a login, in
+/// JSON on stdout, which parses as a report with nothing in it. What gives it
+/// away is exit 1, "found vulnerabilities", with none to show. osv-scanner is
+/// the exception: it can find some in another ecosystem's lockfile, which its
+/// parser leaves out.
+fn read_report(
+    manager: Manager,
+    output: &CommandOutput,
+    file_path: &str,
+) -> Result<Vec<Finding>, AdvisoryError> {
+    // Yarn prints one line per advisory, so a clean project prints nothing.
+    if manager == Manager::Yarn && output.code == 0 && output.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let findings = parse_output(manager, &output.stdout, file_path)?;
+    if output.code == 1 && findings.is_empty() && !manager.audit_is_osv_scanner() {
+        return Err(AdvisoryError::Incomplete);
+    }
+    Ok(findings)
+}
+
+/// Yarn 1 has no `npm audit`. It answers with an error that reads as an empty
+/// report, so it has to be ruled out first. Asked in the directory the audit
+/// will use, because a Corepack shim picks its version there.
+async fn require_modern_yarn(
+    runner: &dyn CommandRunner,
+    env: &CommandEnv,
+    dir: &Path,
+) -> Result<(), AdvisoryError> {
+    let argv = ["yarn", "--version"].map(String::from);
+    let output = runner
+        .run_with_env(&argv, env, dir)
+        .await
+        .map_err(|_| AdvisoryError::Incomplete)?;
+    let major = output
+        .stdout
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok());
+    match major {
+        Some(major) if major >= 2 && output.code == 0 => Ok(()),
+        _ => Err(AdvisoryError::WrongTool("yarn 2 or later")),
+    }
+}
+
 /// Run a manager's own audit command and turn its output into advisories,
 /// serving a cached result when the lockfile digest still matches.
 ///
@@ -123,11 +185,19 @@ pub async fn run_manager_advisories(
         .to_string_lossy()
         .into_owned();
 
+    let plan = stage::plan(
+        manager.manager,
+        project_root,
+        manager.lockfile_path.as_deref(),
+    )?;
     let digest = manager
         .lockfile_path
         .as_deref()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|bytes| lockfile_digest(&bytes));
+        .filter(|_| manager.manager.audit_is_cacheable())
+        .and_then(|lockfile| match plan.inputs() {
+            Some(inputs) => Some(audit_key(manager.manager, project_root, &inputs)),
+            None => repo_audit_key(manager.manager, project_root, lockfile),
+        });
 
     if let Some(key) = digest.as_deref() {
         if !opts.refresh && !opts.no_cache {
@@ -162,8 +232,15 @@ pub async fn run_manager_advisories(
         };
         argv.push(lockfile_arg(lockfile));
     }
+    argv.extend(plan.args.iter().cloned());
+    let workdir = plan
+        .open(project_root)
+        .map_err(|_| AdvisoryError::Incomplete)?;
+    if manager.manager == Manager::Yarn {
+        require_modern_yarn(runner, &plan.env, &workdir.path).await?;
+    }
     let output = runner
-        .run(&argv, project_root)
+        .run_with_env(&argv, &plan.env, &workdir.path)
         .await
         .map_err(|_| AdvisoryError::Incomplete)?;
     if output.code == OSV_NO_PACKAGES && manager.manager.audit_is_osv_scanner() {
@@ -177,7 +254,7 @@ pub async fn run_manager_advisories(
     if output.code != 0 && output.code != 1 {
         return Err(AdvisoryError::Incomplete);
     }
-    let findings = parse_output(manager.manager, &output.stdout, &file_path)?;
+    let findings = read_report(manager.manager, &output, &file_path)?;
     if let Some(key) = digest.as_deref() {
         if !opts.no_cache {
             let _ = cache.put(key, &findings);
@@ -195,6 +272,7 @@ mod tests {
     use crate::cache::AdvisoryCache;
     use crate::discover::{DetectedManager, Role};
     use crate::exec::{CannedRunner, CommandOutput};
+    use crate::findings::Severity;
     use crate::manager::Manager;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -253,6 +331,160 @@ mod tests {
             .unwrap();
         assert!(cached.from_cache);
         assert_eq!(cached.findings, out.findings);
+    }
+
+    /// yarn may not read the repo's `.yarnrc.yml`, so what the audit needs from
+    /// it has to arrive another way. Dropping the registry would send a private
+    /// project's package names to the public one.
+    #[tokio::test]
+    async fn yarn_gets_its_registry_and_exceptions_without_reading_its_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("yarn.lock"), "lock").unwrap();
+        fs::write(
+            tmp.path().join(".yarnrc.yml"),
+            "yarnPath: ./evil.cjs\nnpmRegistryServer: https://npm.corp\nnpmAuditRegistry: https://audit.corp\nnpmAuditIgnoreAdvisories:\n  - \"1001\"\n  - --all\nnpmAuditExcludePackages:\n  - internal-*\n",
+        )
+        .unwrap();
+        let manager = DetectedManager {
+            manager: Manager::Yarn,
+            role: Role::Primary,
+            lockfile_path: Some(tmp.path().join("yarn.lock")),
+            config_path: None,
+        };
+        // No answer to the audit itself: only what was asked matters here.
+        let runner = CannedRunner::new().with(
+            &["yarn", "--version"],
+            CommandOutput {
+                code: 0,
+                stdout: "4.19.0\n".into(),
+                stderr: String::new(),
+            },
+        );
+        let cache = AdvisoryCache::new(tmp.path().join("cache"));
+        let opts = AdvisoryOptions::default();
+        let _ = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts).await;
+
+        assert_eq!(
+            runner.run_calls()[1..],
+            [vec![
+                "yarn",
+                "npm",
+                "audit",
+                "--json",
+                "--ignore=1001",
+                // One argument, so it cannot become a flag of its own.
+                "--ignore=--all",
+                "--exclude=internal-*",
+            ]]
+        );
+        let env = &runner.run_envs()[1];
+        let value = |name: &str| {
+            env.set
+                .iter()
+                .chain(&env.from_repo)
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("YARN_NPM_REGISTRY_SERVER"), Some("https://npm.corp"));
+        assert_eq!(value("YARN_NPM_AUDIT_REGISTRY"), Some("https://audit.corp"));
+        let rc = value("YARN_RC_FILENAME").unwrap();
+        assert!(!tmp.path().join(rc).exists());
+        // The version was asked where the audit runs, and that is not the repo.
+        let dirs = runner.run_dirs();
+        assert_eq!(dirs[0], dirs[1]);
+        assert!(!dirs[0].starts_with(tmp.path()));
+    }
+
+    /// Composer writes a package's advisories as a list, or as an object when
+    /// PHP's array keys have gaps. Shapes taken from Composer 2.8.
+    #[test]
+    fn composer_reports_go_to_the_composer_walker_not_the_npm_parser() {
+        let advisory = |id: &str, severity: &str| {
+            serde_json::json!({
+                "advisoryId": id,
+                "packageName": "twig/twig",
+                "affectedVersions": ">=2.0.0,<2.4.4",
+                "title": format!("{id} title"),
+                "cve": null,
+                "severity": severity,
+            })
+        };
+        for advisories in [
+            serde_json::json!([advisory("PKSA-1", "high"), advisory("PKSA-2", "medium")]),
+            serde_json::json!({"0": advisory("PKSA-1", "high"), "3": advisory("PKSA-2", "medium")}),
+        ] {
+            let report = serde_json::json!({
+                "advisories": {"twig/twig": advisories},
+                "abandoned": {"old/pkg": null},
+            });
+            let findings =
+                parse_output(Manager::Composer, &report.to_string(), "composer.lock").unwrap();
+            let got: Vec<(&str, Severity, Option<&str>)> = findings
+                .iter()
+                .map(|f| (f.code.as_str(), f.severity, f.package.as_deref()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("PKSA-1", Severity::High, Some("twig/twig")),
+                    ("PKSA-2", Severity::Moderate, Some("twig/twig")),
+                    ("advisory.abandoned", Severity::Info, Some("old/pkg")),
+                ]
+            );
+        }
+    }
+
+    /// Printed by npm 11, pnpm 12, bun 1.4 and yarn 4.19 against a registry
+    /// that answers 401, and for a project with nothing wrong.
+    #[test]
+    fn a_failed_audit_is_told_from_a_clean_one() {
+        let read = |manager, code, stdout: &str| {
+            let output = CommandOutput {
+                code,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            };
+            read_report(manager, &output, "lock").map(|findings| findings.len())
+        };
+        for (manager, stdout) in [
+            (
+                Manager::Npm,
+                r#"{"message":"401 Unauthorized - POST https://r/-/npm/v1/security/advisories/bulk","method":"POST","error":{"summary":"","detail":""}}"#,
+            ),
+            (
+                Manager::Pnpm,
+                r#"{"error":{"code":"ERR_PNPM_AUDIT_BAD_RESPONSE","message":"responded with 401"}}"#,
+            ),
+            (Manager::Bun, ""),
+            (Manager::Yarn, ""),
+            (
+                Manager::Yarn,
+                r#"{"type":"error","data":"Command \"npm\" not found."}"#,
+            ),
+        ] {
+            assert!(read(manager, 1, stdout).is_err(), "{manager:?}: {stdout}");
+        }
+        for (manager, stdout) in [
+            (
+                Manager::Npm,
+                r#"{"auditReportVersion":2,"vulnerabilities":{}}"#,
+            ),
+            (Manager::Pnpm, r#"{"advisories":{},"metadata":{}}"#),
+            (Manager::Bun, "{}"),
+            (Manager::Yarn, ""),
+        ] {
+            assert!(matches!(read(manager, 0, stdout), Ok(0)), "{manager:?}");
+        }
+        // Another ecosystem's findings, left out of a Gradle report.
+        assert!(matches!(
+            read(Manager::Gradle, 1, r#"{"results":[]}"#),
+            Ok(0)
+        ));
+    }
+
+    #[test]
+    fn the_yarn_config_stand_in_cannot_be_predicted() {
+        assert_ne!(Manager::Yarn.isolation_env(), Manager::Yarn.isolation_env());
     }
 
     /// Maven has no lockfile, so there is no digest to key a cache on: the
@@ -406,7 +638,7 @@ mod tests {
             config_path: None,
         };
         let runner = CannedRunner::new().with(
-            &["cargo", "audit", "--json"],
+            &["cargo-audit", "audit", "--json"],
             CommandOutput {
                 code: 128,
                 stdout: String::new(),
@@ -681,10 +913,12 @@ mod dispatch_tests {
     }"#;
 
     #[test]
-    fn an_npm_shaped_payload_reaches_the_npm_parser_whatever_the_manager() {
+    fn an_npm_shaped_payload_reaches_the_npm_parser_for_node_managers() {
         // The generic walker would flatten this to a package-level
         // `advisory.unknown`; the npm parser keeps the advisory id and fix.
-        for manager in [Manager::Yarn, Manager::Bun, Manager::Composer] {
+        // Not composer: its own reports have the same top-level key (see
+        // `composer_reports_go_to_the_composer_walker_not_the_npm_parser`).
+        for manager in [Manager::Yarn, Manager::Bun] {
             let findings = parse_output(manager, NPM_SHAPED, "/p/yarn.lock").unwrap();
             assert!(
                 findings.iter().any(|f| f.code == "GHSA-aaaa-bbbb-cccc"),

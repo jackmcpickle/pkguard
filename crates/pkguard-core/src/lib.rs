@@ -1,6 +1,7 @@
 pub mod advisories;
 pub mod apply;
 pub mod cache;
+pub mod child_env;
 pub mod clock;
 pub mod config;
 pub mod discover;

@@ -15,6 +15,31 @@ pub struct RenderOptions {
     pub audits_skipped: bool,
 }
 
+/// `text` with everything a terminal would act on spelled out.
+///
+/// Package names, paths, URLs and advisory titles come from the scanned repo
+/// or a registry. Printed raw, an escape sequence in one could erase a finding
+/// or fake a clean result. Covers control characters and the bidirectional and
+/// zero-width characters that reorder or hide text.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        );
+        if c.is_control() || hidden {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn paint(text: &str, style: Style, opts: &RenderOptions) -> String {
     if opts.color {
         format!("{}", text.style(style))
@@ -34,10 +59,10 @@ const fn severity_style(severity: Severity) -> Style {
 }
 
 fn display_name(root: &Path) -> String {
-    root.file_name().map_or_else(
+    printable(&root.file_name().map_or_else(
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    )
+    ))
 }
 
 fn package_cell(finding: &Finding) -> String {
@@ -264,9 +289,9 @@ impl Column {
     fn cell(self, finding: &Finding) -> String {
         match self {
             Self::Severity => finding.severity.as_str().to_string(),
-            Self::Code => finding.code.clone(),
-            Self::Package => package_cell(finding),
-            Self::Detail => finding.message.clone(),
+            Self::Code => printable(&finding.code),
+            Self::Package => printable(&package_cell(finding)),
+            Self::Detail => printable(&finding.message),
         }
     }
 }
@@ -350,7 +375,7 @@ fn write_detail_line(out: &mut String, finding: &Finding, widths: &[usize], opts
         out,
         "{:indent$}{}",
         "",
-        paint(detail, Style::new().dimmed(), opts)
+        paint(&printable(detail), Style::new().dimmed(), opts)
     );
 }
 
@@ -361,6 +386,7 @@ fn write_fixed_lines(out: &mut String, root: &Path, report: &ProjectReport, opts
     for (file, reason) in &applied.skipped {
         let path = file.strip_prefix(root).unwrap_or(file.as_path());
         let line = format!("skipped  {}: {}", path.display(), reason.as_str());
+        let line = printable(&line);
         let _ = writeln!(out, "  {}", paint(&line, Style::new().yellow(), opts));
     }
     for change in &applied.changes {
@@ -376,6 +402,7 @@ fn write_fixed_lines(out: &mut String, root: &Path, report: &ProjectReport, opts
             change.current,
             change.next
         );
+        let line = printable(&line);
         let _ = writeln!(out, "  {}", paint(&line, Style::new().dimmed(), opts));
     }
 }

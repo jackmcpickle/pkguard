@@ -1,14 +1,16 @@
-use crate::advisories::{run_manager_advisories, AdvisoryOptions};
+use crate::advisories::{run_manager_advisories, AdvisoryError, AdvisoryOptions};
 use crate::apply::ApplyResult;
 use crate::cache::AdvisoryCache;
+use crate::child_env::CommandEnv;
 use crate::clock::{Clock, SystemClock};
-use crate::config::{layer_configs, parse_config, resolve_settings, ConfigFile};
+use crate::config::{layer_configs, parse_config, resolve_settings, unknown_manager, ConfigFile};
 use crate::discover::{discover_projects, Project, Role};
 use crate::exec::CommandRunner;
 use crate::findings::{Finding, FindingKind, Severity};
 use crate::manager::Manager;
 use crate::policy::{exit_code_for, fails_gate, ExitCode, Preset};
 use crate::settings::ProjectFacts;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -83,6 +85,12 @@ pub enum AuditEvent {
         config_sources: Vec<PathBuf>,
         applied: Option<ApplyResult>,
     },
+    /// A user or scan-root config that could not be used. Nothing is scanned:
+    /// the policy it was meant to set is unknown.
+    ConfigInvalid {
+        path: PathBuf,
+        message: String,
+    },
     Done(ScanSummary),
 }
 
@@ -134,6 +142,14 @@ pub fn default_jobs() -> usize {
     std::thread::available_parallelism().map_or(8, |n| (n.get() * 2).min(16))
 }
 
+/// `--jobs`, then `jobs` from the config, then the default. 0 means unset.
+fn effective_jobs(flag: usize, config: Option<usize>) -> usize {
+    [flag, config.unwrap_or(0)]
+        .into_iter()
+        .find(|jobs| *jobs > 0)
+        .unwrap_or_else(default_jobs)
+}
+
 /// Installed version per package manager, probed once for the whole run.
 pub type PmVersions = BTreeMap<Manager, String>;
 
@@ -166,7 +182,17 @@ async fn probe_pm_versions(wanted: &[Manager], runner: &dyn CommandRunner) -> Pm
             continue;
         }
         let argv = vec![binary.to_string(), "--version".to_string()];
-        if let Ok(output) = runner.run(&argv, Path::new(".")).await {
+        // Isolated and away from the scan root: `yarn --version` is enough to
+        // run a repo's `yarnPath`, and pnpm answers with the version the
+        // current directory pins.
+        let env = CommandEnv {
+            set: manager.isolation_env(),
+            ..CommandEnv::default()
+        };
+        if let Ok(output) = runner
+            .run_with_env(&argv, &env, &std::env::temp_dir())
+            .await
+        {
             if output.code == 0 {
                 if let Some(version) = parse_version(&output.stdout) {
                     versions.insert(*manager, version);
@@ -177,9 +203,69 @@ async fn probe_pm_versions(wanted: &[Manager], runner: &dyn CommandRunner) -> Pm
     versions
 }
 
-fn read_config(path: &Path) -> Option<ConfigFile> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_config(&raw).ok()
+/// `Ok(None)` when there is no such file. A file that exists but cannot be used
+/// is an error: carrying on would apply a policy nobody chose.
+fn read_config(path: &Path) -> Result<Option<ConfigFile>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let config = parse_config(&raw).map_err(|err| err.message().to_string())?;
+    if let Some(name) = unknown_manager(&config) {
+        return Err(format!("managers: unknown manager `{name}`"));
+    }
+    // Checked per file, so the error names the file with the bad pattern.
+    exclude_matcher(Path::new(""), &config)?;
+    Ok(Some(config))
+}
+
+/// Drop the managers `managers` leaves out; `None` when nothing is left.
+///
+/// Takes the run's config, never the repo's: a repo that could narrow this
+/// would take itself out of a scan of the folder it sits in.
+fn select_managers(mut project: Project, base: &ConfigFile) -> Option<Project> {
+    if let Some(wanted) = &base.managers {
+        project
+            .managers
+            .retain(|m| wanted.iter().any(|name| name == m.manager.name()));
+    }
+    (!project.managers.is_empty()).then_some(project)
+}
+
+fn invalid_config_finding(path: &Path, message: &str) -> Finding {
+    Finding {
+        kind: FindingKind::Settings,
+        code: "config.invalid".into(),
+        message: format!("config file was not applied: {message}"),
+        detail: None,
+        severity: Severity::High,
+        path: path.to_string_lossy().into_owned(),
+        fixable: false,
+        manager: None,
+        package: None,
+        current_version: None,
+        fix_version: None,
+        fix: None,
+    }
+}
+
+/// Compile `exclude`. Patterns are anchored at the scan root like a
+/// `.gitignore` there.
+fn exclude_matcher(root: &Path, config: &ConfigFile) -> Result<Gitignore, String> {
+    let mut builder = GitignoreBuilder::new(root);
+    for pattern in config.exclude.iter().flatten() {
+        builder
+            .add_line(None, pattern)
+            .map_err(|err| format!("exclude: {err}"))?;
+    }
+    builder.build().map_err(|err| format!("exclude: {err}"))
+}
+
+fn is_excluded(matcher: &Gitignore, root: &Path, project: &Path) -> bool {
+    project.strip_prefix(root).is_ok_and(|rel| {
+        !rel.as_os_str().is_empty() && matcher.matched_path_or_any_parents(rel, true).is_ignore()
+    })
 }
 
 fn missing_binary_finding(project_root: &Path, manager: Manager, binary: &str) -> Finding {
@@ -237,9 +323,16 @@ async fn audit_project(
     let mut config_sources = base_sources.to_vec();
     let mut layers: Vec<ConfigFile> = vec![base_config.clone()];
     let repo_config_path = project.root.join(".pkguard.toml");
-    if let Some(repo_cfg) = read_config(&repo_config_path) {
-        layers.push(repo_cfg);
-        config_sources.push(repo_config_path);
+    let mut config_error = None;
+    match read_config(&repo_config_path) {
+        Ok(Some(repo_cfg)) => {
+            layers.push(repo_cfg);
+            config_sources.push(repo_config_path);
+        }
+        Ok(None) => {}
+        Err(message) => {
+            config_error = Some(invalid_config_finding(&repo_config_path, &message));
+        }
     }
     let mut config = layer_configs(layers.iter());
     if let Some(preset) = opts.preset_override {
@@ -253,7 +346,8 @@ async fn audit_project(
         no_cache: opts.no_cache,
     };
 
-    let applied = if opts.fix {
+    // Fixes follow the policy, so an unreadable policy means no writes.
+    let applied = if opts.fix && config_error.is_none() {
         let plan = crate::apply::plan_fixes(project, &findings);
         let mode = if opts.dry_run {
             crate::apply::ApplyMode::DryRun
@@ -294,6 +388,9 @@ async fn audit_project(
         )
         .await;
     }
+
+    let incomplete = incomplete || config_error.is_some();
+    findings.extend(config_error);
 
     ProjectResult {
         findings,
@@ -350,29 +447,54 @@ async fn run_advisories(
             });
             continue;
         }
-        if let Ok(result) =
-            run_manager_advisories(&project.root, manager, runner, cache, advisory_opts).await
+        let error = match run_manager_advisories(
+            &project.root,
+            manager,
+            runner,
+            cache,
+            advisory_opts,
+        )
+        .await
         {
-            outcome.audit = AuditStatus::Audited;
-            findings.extend(result.findings.clone());
-            let _ = events.send(AuditEvent::ManagerFinished {
-                root: project.root.clone(),
-                manager: manager.manager,
-                findings: result.findings,
-                from_cache: result.from_cache,
-                incomplete: false,
-            });
-        } else {
-            outcome.audit = AuditStatus::Incomplete;
-            incomplete = true;
-            let _ = events.send(AuditEvent::ManagerFinished {
-                root: project.root.clone(),
-                manager: manager.manager,
-                findings: Vec::new(),
-                from_cache: false,
-                incomplete: true,
-            });
-        }
+            Ok(result) => {
+                outcome.audit = AuditStatus::Audited;
+                findings.extend(result.findings.clone());
+                let _ = events.send(AuditEvent::ManagerFinished {
+                    root: project.root.clone(),
+                    manager: manager.manager,
+                    findings: result.findings,
+                    from_cache: result.from_cache,
+                    incomplete: false,
+                });
+                continue;
+            }
+            Err(error) => error,
+        };
+        outcome.audit = AuditStatus::Incomplete;
+        incomplete = true;
+        // The binary checked above is not always the one that does the audit.
+        // cargo's is a separate tool, and `yarn` may be Yarn 1. Say what is
+        // missing, or the run just fails.
+        let tool = match error {
+            AdvisoryError::WrongTool(tool) => Some(tool),
+            AdvisoryError::Incomplete => manager
+                .manager
+                .audit_argv()
+                .and_then(|argv| argv.first().copied())
+                .filter(|program| *program != binary && !runner.which(program)),
+        };
+        let missing: Vec<Finding> = tool
+            .map(|tool| missing_binary_finding(&project.root, manager.manager, tool))
+            .into_iter()
+            .collect();
+        findings.extend(missing.clone());
+        let _ = events.send(AuditEvent::ManagerFinished {
+            root: project.root.clone(),
+            manager: manager.manager,
+            findings: missing,
+            from_cache: false,
+            incomplete: true,
+        });
     }
     incomplete
 }
@@ -380,21 +502,50 @@ async fn run_advisories(
 /// The run-wide config layers and the files they came from, in application
 /// order (user config, then `.pkguard.toml` at the scan root). Per-repo config
 /// is layered on top of this later, per project.
-fn base_config_for(root: &Path, user_config: Option<&Path>) -> (ConfigFile, Vec<PathBuf>) {
+///
+/// # Errors
+///
+/// The path and reason when either file exists but cannot be used.
+fn base_config_for(
+    root: &Path,
+    user_config: Option<&Path>,
+) -> Result<(ConfigFile, Vec<PathBuf>), (PathBuf, String)> {
     let mut layers = Vec::new();
     let mut sources: Vec<PathBuf> = Vec::new();
-    if let Some(user_path) = user_config {
-        if let Some(user) = read_config(user_path) {
-            layers.push(user);
-            sources.push(user_path.to_path_buf());
+    let scan_root_path = root.join(".pkguard.toml");
+    for path in user_config.into_iter().chain([scan_root_path.as_path()]) {
+        match read_config(path) {
+            Ok(Some(config)) => {
+                layers.push(config);
+                sources.push(path.to_path_buf());
+            }
+            Ok(None) => {}
+            Err(message) => return Err((path.to_path_buf(), message)),
         }
     }
-    let scan_root_path = root.join(".pkguard.toml");
-    if let Some(scan_root) = read_config(&scan_root_path) {
-        layers.push(scan_root);
-        sources.push(scan_root_path);
+    Ok((layer_configs(layers.iter()), sources))
+}
+
+/// `base_config_for` plus its compiled `exclude`.
+///
+/// # Errors
+///
+/// The path and reason when a config file cannot be used.
+fn run_config(
+    root: &Path,
+    user_config: Option<&Path>,
+) -> Result<(ConfigFile, Vec<PathBuf>, Gitignore), (PathBuf, String)> {
+    let (config, sources) = base_config_for(root, user_config)?;
+    match exclude_matcher(root, &config) {
+        Ok(matcher) => Ok((config, sources, matcher)),
+        Err(message) => Err((
+            sources
+                .last()
+                .cloned()
+                .unwrap_or_else(|| root.to_path_buf()),
+            message,
+        )),
     }
-    (layer_configs(layers.iter()), sources)
 }
 
 /// Distinct primary managers across the run, in first-seen order.
@@ -437,6 +588,33 @@ fn collect_settings_findings(
     findings
 }
 
+/// Wait for every project and tally the run.
+async fn summarize(handles: Vec<tokio::task::JoinHandle<ProjectResult>>) -> ScanSummary {
+    let mut projects = 0usize;
+    let mut incomplete = false;
+    let mut policy_failure = false;
+    for handle in handles {
+        // A project whose task died was not audited; that is not a pass.
+        let Ok(result) = handle.await else {
+            incomplete = true;
+            continue;
+        };
+        projects += 1;
+        incomplete |= result.incomplete;
+        let gate = result.preset.gate();
+        policy_failure |= result
+            .findings
+            .iter()
+            .any(|f| fails_gate(f.kind, f.severity, gate));
+    }
+    ScanSummary {
+        projects,
+        incomplete,
+        policy_failure,
+        exit: exit_code_for(projects, incomplete, false, policy_failure),
+    }
+}
+
 /// Streams `AuditEvent`s for a scan of `root`; the channel closes after `Done`.
 pub fn scan(
     root: PathBuf,
@@ -461,16 +639,36 @@ pub fn scan_with_clock(
 ) -> mpsc::UnboundedReceiver<AuditEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let (base_config, base_sources) = base_config_for(&root, opts.user_config.as_deref());
+        let (base_config, base_sources, excluded) =
+            match run_config(&root, opts.user_config.as_deref()) {
+                Ok(base) => base,
+                Err((path, message)) => {
+                    let _ = tx.send(AuditEvent::ConfigInvalid { path, message });
+                    let _ = tx.send(AuditEvent::Done(ScanSummary {
+                        projects: 0,
+                        incomplete: true,
+                        policy_failure: false,
+                        exit: ExitCode::Incomplete,
+                    }));
+                    return;
+                }
+            };
 
         let discovery_root = root.clone();
-        let projects = tokio::task::spawn_blocking(move || {
+        let projects: Vec<Project> = tokio::task::spawn_blocking(move || {
             let mut projects = Vec::new();
-            discover_projects(&discovery_root, &mut |p| projects.push(p));
+            discover_projects(&discovery_root, &mut |p| {
+                if !is_excluded(&excluded, &discovery_root, &p.root) {
+                    projects.push(p);
+                }
+            });
             projects
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|project| select_managers(project, &base_config))
+        .collect();
 
         // Distinct primary managers across the whole run, probed once each.
         //
@@ -484,11 +682,7 @@ pub fn scan_with_clock(
             probe_pm_versions(&primary_managers(&projects), runner.as_ref()).await
         });
 
-        let jobs = if opts.jobs == 0 {
-            default_jobs()
-        } else {
-            opts.jobs
-        };
+        let jobs = effective_jobs(opts.jobs, base_config.jobs);
         let semaphore = Arc::new(Semaphore::new(jobs));
         let cache =
             Arc::new(AdvisoryCache::new(opts.cache_dir.clone()).with_clock(Arc::clone(&clock)));
@@ -535,28 +729,7 @@ pub fn scan_with_clock(
             }));
         }
 
-        let mut projects_count = 0usize;
-        let mut incomplete = false;
-        let mut policy_failure = false;
-        for handle in handles {
-            if let Ok(result) = handle.await {
-                projects_count += 1;
-                incomplete |= result.incomplete;
-                let gate = result.preset.gate();
-                policy_failure |= result
-                    .findings
-                    .iter()
-                    .any(|f| fails_gate(f.kind, f.severity, gate));
-            }
-        }
-
-        let exit = exit_code_for(projects_count, incomplete, false, policy_failure);
-        let _ = tx.send(AuditEvent::Done(ScanSummary {
-            projects: projects_count,
-            incomplete,
-            policy_failure,
-            exit,
-        }));
+        let _ = tx.send(AuditEvent::Done(summarize(handles).await));
     });
     rx
 }
@@ -583,6 +756,14 @@ mod tests {
     }"#;
 
     const NPM_CLEAN: &str = r#"{"auditReportVersion": 2, "vulnerabilities": {}}"#;
+
+    #[test]
+    fn the_jobs_flag_beats_the_config_and_zero_means_unset() {
+        assert_eq!(effective_jobs(3, Some(5)), 3);
+        assert_eq!(effective_jobs(0, Some(5)), 5);
+        assert_eq!(effective_jobs(0, Some(0)), default_jobs());
+        assert_eq!(effective_jobs(0, None), default_jobs());
+    }
 
     #[test]
     fn a_bare_version_line_is_the_version() {
@@ -619,7 +800,7 @@ mod tests {
         let dir = root.join(name);
         fs::write(
             dir.join("package.json"),
-            r#"{"packageManager": "npm@11.0.0"}"#,
+            r#"{"packageManager": "npm@12.0.0"}"#,
         )
         .unwrap();
         fs::write(
@@ -916,14 +1097,23 @@ mod tests {
     async fn scans_yarn_settings_and_live_audit() {
         let tmp = tempfile::tempdir().unwrap();
         compliant_yarn_repo(tmp.path(), "app");
-        let runner = CannedRunner::new().with(
-            &["yarn", "npm", "audit", "--json"],
-            CommandOutput {
-                code: 1,
-                stdout: YARN_HIGH.into(),
-                stderr: String::new(),
-            },
-        );
+        let runner = CannedRunner::new()
+            .with(
+                &["yarn", "--version"],
+                CommandOutput {
+                    code: 0,
+                    stdout: "4.19.0\n".into(),
+                    stderr: String::new(),
+                },
+            )
+            .with(
+                &["yarn", "npm", "audit", "--json"],
+                CommandOutput {
+                    code: 1,
+                    stdout: YARN_HIGH.into(),
+                    stderr: String::new(),
+                },
+            );
         let events = run_scan(tmp.path(), runner).await;
         let findings: Vec<String> = events
             .iter()
@@ -954,9 +1144,40 @@ mod tests {
         fs::write(dir.join("Cargo.lock"), format!("lock-{name}")).unwrap();
         fs::write(
             dir.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = 1440\n",
+            "[registry]\nglobal-min-publish-age = \"1 day\"\n",
         )
         .unwrap();
+    }
+
+    /// `cargo` is installed; whether `cargo-audit` is, is up to the test.
+    fn cargo_on_path() -> CannedRunner {
+        CannedRunner::new().with(
+            &["cargo", "--version"],
+            CommandOutput {
+                code: 0,
+                stdout: "cargo 1.100.1".into(),
+                stderr: String::new(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn cargo_without_cargo_audit_is_incomplete_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        compliant_cargo_repo(tmp.path(), "app");
+        let events = run_scan(tmp.path(), cargo_on_path()).await;
+        assert_eq!(summary(&events).exit, ExitCode::Incomplete);
+        let messages: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AuditEvent::ProjectFinished { findings, .. } => Some(findings.clone()),
+                _ => None,
+            })
+            .flatten()
+            .map(|f| f.message)
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("cargo-audit binary not found"));
     }
 
     const CARGO_HIGH: &str = r#"{"vulnerabilities":{"list":[{"advisory":{"id":"RUSTSEC-2024-0001","title":"cargo issue","package":"foo"},"severity":"high"}]}}"#;
@@ -965,8 +1186,8 @@ mod tests {
     async fn scans_cargo_settings_and_live_audit() {
         let tmp = tempfile::tempdir().unwrap();
         compliant_cargo_repo(tmp.path(), "app");
-        let runner = CannedRunner::new().with(
-            &["cargo", "audit", "--json"],
+        let runner = cargo_on_path().with(
+            &["cargo-audit", "audit", "--json"],
             CommandOutput {
                 code: 1,
                 stdout: CARGO_HIGH.into(),
@@ -1019,7 +1240,11 @@ mod tests {
         .unwrap();
         let runner = CannedRunner::new();
         let events = run_scan(tmp.path(), runner).await;
-        assert_eq!(project_findings(&events), Vec::<Finding>::new());
+        let codes: Vec<String> = project_findings(&events)
+            .into_iter()
+            .map(|f| f.code)
+            .collect();
+        assert_eq!(codes, vec!["registry.deprecated"]);
         let s = summary(&events);
         assert_eq!(s.exit, ExitCode::Clean);
     }
@@ -1327,7 +1552,15 @@ mod tests {
         let before = fs::read(&npmrc).unwrap();
         let runner = CannedRunner::new()
             .with(
-                &["git", "status", "--porcelain"],
+                &crate::apply::GIT_FILTERS,
+                CommandOutput {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            )
+            .with(
+                &crate::apply::GIT_STATUS,
                 CommandOutput {
                     code: 0,
                     stdout: " M .npmrc\n".into(),

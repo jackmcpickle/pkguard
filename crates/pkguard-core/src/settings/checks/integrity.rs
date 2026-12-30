@@ -6,7 +6,8 @@ use crate::format::yaml::{self, Yaml};
 use crate::manager::Manager;
 use crate::maven::MavenProject;
 use crate::policy::Preset;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 const STRICT_CHECKSUMS: [&str; 2] = ["-C", "--strict-checksums"];
 const LAX_CHECKSUMS: [&str; 2] = ["-c", "--lax-checksums"];
@@ -88,6 +89,146 @@ pub fn maven_checksums(project: &MavenProject, config_path: &Path, preset: Prese
     )]
 }
 
+/// A setting that stops the manager verifying who it downloads from. Turning
+/// it off is always deliberate, so it is high under every preset.
+fn tls_disabled(message: &str, config_path: &Path, manager: Manager, edit: ConfigEdit) -> Finding {
+    fixable_finding(
+        "integrity.strict-ssl",
+        message,
+        Severity::High,
+        config_path,
+        manager,
+        fix_for(manager, config_path, vec![edit]),
+    )
+}
+
+#[must_use]
+pub fn npm_tls(npmrc: &BTreeMap<String, String>, npmrc_path: &Path) -> Vec<Finding> {
+    if npmrc.get("strict-ssl").map(String::as_str) != Some("false") {
+        return Vec::new();
+    }
+    vec![tls_disabled(
+        "npm strict-ssl must not be false",
+        npmrc_path,
+        Manager::Npm,
+        ConfigEdit::set("strict-ssl", true),
+    )]
+}
+
+#[must_use]
+pub fn pnpm_tls(yaml: &Yaml, yaml_path: &Path) -> Vec<Finding> {
+    if !yaml::is_false(yaml::get(yaml, "strictSsl")) {
+        return Vec::new();
+    }
+    vec![tls_disabled(
+        "pnpm strictSsl must not be false",
+        yaml_path,
+        Manager::Pnpm,
+        ConfigEdit::set("strictSsl", true),
+    )]
+}
+
+/// `localhost`, `127.0.0.1:8080`, `https://[::1]`: traffic that never leaves
+/// the machine.
+fn is_loopback(host: &str) -> bool {
+    let bare = host.split_once("://").map_or(host, |(_, rest)| rest);
+    let bare = bare.split('/').next().unwrap_or_default();
+    let name = if let Some(v6) = bare.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else if bare.matches(':').count() == 1 {
+        bare.split(':').next().unwrap_or_default()
+    } else {
+        bare
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[must_use]
+pub fn uv_tls(cfg: &toml::Value, config_path: &Path, key_prefix: &str) -> Vec<Finding> {
+    let hosts: Vec<&str> = cfg
+        .get("allow-insecure-host")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter(|host| !is_loopback(host))
+        .collect();
+    if hosts.is_empty() {
+        return Vec::new();
+    }
+    vec![tls_disabled(
+        &format!(
+            "uv allow-insecure-host turns off certificate checks for {}",
+            hosts.join(", ")
+        ),
+        config_path,
+        Manager::Uv,
+        ConfigEdit::unset(format!("{key_prefix}allow-insecure-host")),
+    )]
+}
+
+/// The places a `SwiftPM` command line gets committed. `SwiftPM` has no
+/// project setting for these checks, only flags.
+fn swift_command_files(project_root: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = ["Makefile", "fastlane/Fastfile"]
+        .iter()
+        .map(|name| project_root.join(name))
+        .collect();
+    for dir in [".github/workflows", "ci_scripts", "scripts"] {
+        let Ok(entries) = std::fs::read_dir(project_root.join(dir)) else {
+            continue;
+        };
+        files.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml" || ext == "sh")
+        }));
+    }
+    files.sort();
+    files
+}
+
+/// `--resolver-fingerprint-checking warn` and its signing twin let a package
+/// whose recorded fingerprint or publisher has changed through with a warning.
+#[must_use]
+pub fn swiftpm_resolver_flags(project_root: &Path) -> Vec<Finding> {
+    const FLAGS: [&str; 2] = [
+        "--resolver-fingerprint-checking",
+        "--resolver-signing-entity-checking",
+    ];
+    let mut findings = Vec::new();
+    for path in swift_command_files(project_root) {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for flag in FLAGS {
+            let relaxed = raw
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .flat_map(|line| {
+                    line.match_indices(flag)
+                        .map(move |(at, _)| &line[at + flag.len()..])
+                })
+                .any(|rest| {
+                    rest.trim_start_matches(['=', ' ', '"', '\''])
+                        .starts_with("warn")
+                });
+            if relaxed {
+                findings.push(setting_finding(
+                    "integrity.fingerprint-relaxed",
+                    format!("swift {flag} must be strict, not warn"),
+                    Severity::High,
+                    &path,
+                    Manager::SwiftPm,
+                ));
+            }
+        }
+    }
+    findings
+}
+
 pub fn yarn_checks(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
     let mut findings = Vec::new();
     if let Some(behavior) = yaml::get(yarnrc, "checksumBehavior").and_then(yaml::as_str) {
@@ -118,6 +259,27 @@ pub fn yarn_checks(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
                 yarnrc_path,
                 vec![ConfigEdit::set("enableStrictSsl", true)],
             ),
+        ));
+    }
+    if yaml::is_true(yaml::get(yarnrc, "enforceUnsafeHttp")) {
+        findings.push(tls_disabled(
+            "yarn enforceUnsafeHttp must not be true",
+            yarnrc_path,
+            Manager::Yarn,
+            ConfigEdit::unset("enforceUnsafeHttp"),
+        ));
+    }
+    let any_host = |host: &String| matches!(host.as_str(), "*" | "**");
+    if yaml::string_list(yaml::get(yarnrc, "unsafeHttpWhitelist"))
+        .iter()
+        .any(any_host)
+    {
+        findings.push(setting_finding(
+            "integrity.strict-ssl",
+            "yarn unsafeHttpWhitelist must not allow every host",
+            Severity::High,
+            yarnrc_path,
+            Manager::Yarn,
         ));
     }
     if yaml::is_false(yaml::get(yarnrc, "enableHardenedMode")) {

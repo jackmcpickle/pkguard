@@ -1,6 +1,7 @@
+use crate::child_env::{self, CommandEnv};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,18 @@ pub struct CommandOutput {
 /// (package-manager audits, git) goes through this trait.
 #[async_trait]
 pub trait CommandRunner: Send + Sync {
-    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput>;
+    /// Run `argv` in `cwd` with the environment `child_env` builds for `env`:
+    /// never the whole inherited one.
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &CommandEnv,
+        cwd: &Path,
+    ) -> std::io::Result<CommandOutput>;
+
+    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput> {
+        self.run_with_env(argv, &CommandEnv::default(), cwd).await
+    }
 
     /// Preflight check: is this binary invocable? Missing binaries become a
     /// `pm.missing-binary` info finding rather than a failed audit.
@@ -24,14 +36,36 @@ pub trait CommandRunner: Send + Sync {
 
 pub struct TokioRunner;
 
+/// The variables the user's own npm config refers to, such as a registry token.
+fn user_npmrc_variables() -> Vec<String> {
+    let path = ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]
+        .iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".npmrc")));
+    path.and_then(|path| std::fs::read_to_string(path).ok())
+        .map_or_else(Vec::new, |raw| child_env::npmrc_variables(&raw))
+}
+
 #[async_trait]
 impl CommandRunner for TokioRunner {
-    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput> {
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &CommandEnv,
+        cwd: &Path,
+    ) -> std::io::Result<CommandOutput> {
         let (program, rest) = argv
             .split_first()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"))?;
         let output = tokio::process::Command::new(program)
             .args(rest)
+            .env_clear()
+            .envs(child_env::build(
+                &std::env::vars_os().collect::<Vec<_>>(),
+                &user_npmrc_variables(),
+                env,
+            ))
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output()
@@ -60,6 +94,8 @@ impl CommandRunner for TokioRunner {
 pub struct CannedRunner {
     responses: Arc<Mutex<HashMap<Vec<String>, CommandOutput>>>,
     calls: Arc<Mutex<Vec<Vec<String>>>>,
+    envs: Arc<Mutex<Vec<CommandEnv>>>,
+    dirs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl CannedRunner {
@@ -93,12 +129,41 @@ impl CannedRunner {
     pub fn run_calls(&self) -> Vec<Vec<String>> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// Where each `run_calls` entry ran, in the same order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the call log is poisoned by another thread panicking while
+    /// holding the lock.
+    #[must_use]
+    pub fn run_dirs(&self) -> Vec<PathBuf> {
+        self.dirs.lock().unwrap().clone()
+    }
+
+    /// The environment asked for with each `run_calls` entry, in the same order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the call log is poisoned by another thread panicking while
+    /// holding the lock.
+    #[must_use]
+    pub fn run_envs(&self) -> Vec<CommandEnv> {
+        self.envs.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl CommandRunner for CannedRunner {
-    async fn run(&self, argv: &[String], _cwd: &Path) -> std::io::Result<CommandOutput> {
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &CommandEnv,
+        cwd: &Path,
+    ) -> std::io::Result<CommandOutput> {
+        self.dirs.lock().unwrap().push(cwd.to_path_buf());
         self.calls.lock().unwrap().push(argv.to_vec());
+        self.envs.lock().unwrap().push(env.clone());
         self.responses
             .lock()
             .unwrap()

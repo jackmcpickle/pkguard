@@ -1,4 +1,4 @@
-use super::{fix_for, fixable_finding, ComposerSecurity};
+use super::{fix_for, fixable_finding, setting_finding, ComposerSecurity};
 use crate::config::ResolvedSettings;
 use crate::findings::{Finding, Severity};
 use crate::fix::ConfigEdit;
@@ -105,7 +105,7 @@ pub fn pnpm_check(
 
 #[must_use]
 pub fn yarn_check(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
-    let disabled = ["audit", "npmAudit", "enableNpmAudit"]
+    let disabled = YARN_UNKNOWN_AUDIT_KEYS
         .into_iter()
         .any(|key| yaml::is_false(yaml::get(yarnrc, key)));
     if disabled {
@@ -122,16 +122,52 @@ pub fn yarn_check(yarnrc: &Yaml, yarnrc_path: &Path) -> Vec<Finding> {
     }
 }
 
+/// None of these is a yarn setting, and yarn refuses to run while a
+/// `.yarnrc.yml` holds a key it does not know. The repair is to remove them.
+const YARN_UNKNOWN_AUDIT_KEYS: [&str; 3] = ["audit", "npmAudit", "enableNpmAudit"];
+
 fn yarn_audit_edits(yarnrc: &Yaml) -> Vec<ConfigEdit> {
-    let mut edits = Vec::new();
-    if yaml::get(yarnrc, "audit").is_some() {
-        edits.push(ConfigEdit::unset("audit"));
+    YARN_UNKNOWN_AUDIT_KEYS
+        .into_iter()
+        .filter(|key| yaml::get(yarnrc, key).is_some())
+        .map(ConfigEdit::unset)
+        .collect()
+}
+
+/// Advisories or packages the repo has told its audit to leave out.
+///
+/// An exception is often right, so a list is only worth showing. A `*` is not
+/// an exception: it switches the audit off.
+#[must_use]
+pub fn exceptions(
+    ignored: &[String],
+    setting: &str,
+    config_path: &Path,
+    manager: Manager,
+) -> Vec<Finding> {
+    if ignored.is_empty() {
+        return Vec::new();
     }
-    if yaml::get(yarnrc, "npmAudit").is_some() {
-        edits.push(ConfigEdit::unset("npmAudit"));
+    if ignored.iter().any(|entry| entry == "*") {
+        return vec![setting_finding(
+            "audit.disabled",
+            format!("{} {setting} must not ignore everything", manager.name()),
+            Severity::High,
+            config_path,
+            manager,
+        )];
     }
-    edits.push(ConfigEdit::set("enableNpmAudit", true));
-    edits
+    vec![setting_finding(
+        "audit.exceptions",
+        format!(
+            "{} {setting} hides advisories: {}",
+            manager.name(),
+            ignored.join(", ")
+        ),
+        Severity::Info,
+        config_path,
+        manager,
+    )]
 }
 
 pub fn uv_malware(

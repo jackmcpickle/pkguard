@@ -58,7 +58,7 @@ fn scan_clean_repo_exits_zero() {
     let dir = tmp.path().join("app");
     fs::write(
         dir.join("package.json"),
-        r#"{"packageManager": "npm@11.0.0"}"#,
+        r#"{"packageManager": "npm@12.0.0"}"#,
     )
     .unwrap();
     fs::write(
@@ -180,7 +180,7 @@ fn fake_yarn(root: &Path, audit_json: &str) -> std::path::PathBuf {
     let script = bin.join("yarn");
     fs::write(
         &script,
-        format!("#!/bin/sh\ncat <<'EOF'\n{audit_json}\nEOF\n"),
+        format!("#!/bin/sh\n[ \"$1\" = --version ] && echo 4.19.0 && exit 0\ncat <<'EOF'\n{audit_json}\nEOF\n"),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -224,7 +224,7 @@ fn fixable_npm_repo(root: &Path) -> std::path::PathBuf {
     fs::create_dir_all(dir.join(".git")).unwrap();
     fs::write(
         dir.join("package.json"),
-        r#"{"packageManager": "npm@11.0.0"}"#,
+        r#"{"packageManager": "npm@12.0.0"}"#,
     )
     .unwrap();
     fs::write(dir.join("package-lock.json"), "lock-app").unwrap();
@@ -533,7 +533,7 @@ fn scan_no_audit_exits_zero_and_marks_audits_skipped() {
     let dir = tmp.path().join("app");
     fs::write(
         dir.join("package.json"),
-        r#"{"packageManager": "npm@11.0.0"}"#,
+        r#"{"packageManager": "npm@12.0.0"}"#,
     )
     .unwrap();
     fs::write(

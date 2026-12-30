@@ -1,0 +1,4 @@
+# Supply-chain setting pkguard itself recommends (standard preset). Read by
+# cargo 1.100 and later; older versions ignore it.
+[registry]
+global-min-publish-age = "1 day"

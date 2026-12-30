@@ -63,9 +63,17 @@ pub struct AgenticConfig {
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     pub preset: Option<Preset>,
+    /// Managers to audit; the rest are left out of the scan. Absent means all.
+    /// Like `exclude`, read from the user and scan-root config only.
     pub managers: Option<Vec<String>>,
+    /// Max concurrent audits, 0 for the default. A run has one limit, so this
+    /// is read from the user and scan-root config only.
     pub jobs: Option<usize>,
     pub audit: Option<bool>,
+    /// Gitignore-style patterns, relative to the scan root, for projects to
+    /// leave out. Read from the user and scan-root config only: a nested repo
+    /// cannot take itself out of a scan.
+    pub exclude: Option<Vec<String>>,
     pub policy: Option<PolicyOverrides>,
     pub agentic: Option<AgenticConfig>,
     #[serde(default)]
@@ -80,6 +88,17 @@ pub struct ConfigFile {
 /// does not match the config schema.
 pub fn parse_config(text: &str) -> Result<ConfigFile, toml::de::Error> {
     toml::from_str(text)
+}
+
+/// The first entry in `managers` that names no manager. A typo there would
+/// otherwise leave a manager out of the scan without a word.
+#[must_use]
+pub fn unknown_manager(cfg: &ConfigFile) -> Option<&str> {
+    cfg.managers
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|name| crate::manager::Manager::from_name(name).is_none())
 }
 
 fn merge_policy(
@@ -109,6 +128,7 @@ pub fn layer_configs<'a>(layers: impl IntoIterator<Item = &'a ConfigFile>) -> Co
         out.managers = layer.managers.clone().or(out.managers);
         out.jobs = layer.jobs.or(out.jobs);
         out.audit = layer.audit.or(out.audit);
+        out.exclude = layer.exclude.clone().or(out.exclude);
         out.policy = merge_policy(out.policy.as_ref(), layer.policy.as_ref());
         out.agentic = match (out.agentic.take(), layer.agentic.as_ref()) {
             (base, None) => base,

@@ -351,6 +351,83 @@ fn walk_abandoned(abandoned: &Value, path: &str, manager: Manager, out: &mut Vec
     }
 }
 
+/// `cargo audit`'s `warnings`: yanked crates, and `RustSec` notices that are not
+/// vulnerabilities. cargo-audit does not fail on them, so neither does the
+/// standard gate: yanked and unsound are moderate, the rest is info.
+fn walk_cargo_warnings(warnings: &Value, path: &str, out: &mut Vec<Finding>) {
+    let entries = warnings
+        .as_object()
+        .into_iter()
+        .flat_map(Map::values)
+        .filter_map(Value::as_array)
+        .flatten();
+    for entry in entries {
+        let Some(name) = entry.pointer("/package/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("notice");
+        let id = entry.pointer("/advisory/id").and_then(Value::as_str);
+        let title = entry.pointer("/advisory/title").and_then(Value::as_str);
+        out.push(Finding {
+            kind: FindingKind::Advisory,
+            code: match (kind, id) {
+                ("yanked", _) => "advisory.yanked".to_string(),
+                (_, id) => super::advisory_code(id.unwrap_or_default().to_string()),
+            },
+            message: title.map_or_else(|| format!("{name} is {kind}"), ToOwned::to_owned),
+            detail: None,
+            severity: if matches!(kind, "yanked" | "unsound") {
+                Severity::Moderate
+            } else {
+                Severity::Info
+            },
+            path: path.to_string(),
+            fixable: false,
+            manager: Some(Manager::Cargo),
+            package: Some(name.to_string()),
+            current_version: entry
+                .pointer("/package/version")
+                .and_then(Value::as_str)
+                .and_then(concrete_version),
+            fix_version: None,
+            fix: None,
+        });
+    }
+}
+
+/// `bundle-audit` also reports gem sources fetched without TLS, and exits 1 for
+/// one alone. It names no gem, so the advisory walker passes over it.
+fn insecure_gem_sources(results: &Value, path: &str, out: &mut Vec<Finding>) {
+    for source in results
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("insecure_source"))
+        .filter_map(|item| item.get("source").and_then(Value::as_str))
+    {
+        out.push(Finding {
+            kind: FindingKind::Settings,
+            code: "registry.unpinned".into(),
+            message: format!(
+                "gem sources must use https ({})",
+                crate::maven::redact_url(source)
+            ),
+            detail: None,
+            severity: Severity::High,
+            path: path.to_string(),
+            fixable: false,
+            manager: Some(Manager::Bundler),
+            package: None,
+            current_version: None,
+            fix_version: None,
+            fix: None,
+        });
+    }
+}
+
 fn walk_audit_roots(
     obj: &Map<String, Value>,
     path: &str,
@@ -372,6 +449,16 @@ fn walk_audit_roots(
     for key in ["results", "dependencies", "audits"] {
         if let Some(child) = obj.get(key) {
             walk_collection(child, path, manager, out);
+        }
+    }
+    if manager == Manager::Bundler {
+        if let Some(results) = obj.get("results") {
+            insecure_gem_sources(results, path, out);
+        }
+    }
+    if manager == Manager::Cargo {
+        if let Some(warnings) = obj.get("warnings") {
+            walk_cargo_warnings(warnings, path, out);
         }
     }
     if let Some(abandoned) = obj.get("abandoned") {
@@ -697,5 +784,90 @@ mod tests {
         assert_eq!(findings[0].code, "advisory.abandoned");
         assert_eq!(findings[0].kind, FindingKind::Deprecated);
         assert_eq!(findings[0].package.as_deref(), Some("left-pad"));
+    }
+
+    /// Shape taken from `cargo-audit audit --json`.
+    #[test]
+    fn cargo_warnings_are_reported_below_the_standard_gate() {
+        let report = serde_json::json!({
+            "vulnerabilities": {"list": []},
+            "warnings": {
+                "unmaintained": [{"kind": "unmaintained",
+                    "package": {"name": "unsafe-libyaml", "version": "0.2.11"},
+                    "advisory": {"id": "RUSTSEC-2024-0449", "title": "unsafe-libyaml is unmaintained"}}],
+                "unsound": [{"kind": "unsound",
+                    "package": {"name": "shaky", "version": "1.0.0"},
+                    "advisory": {"id": "RUSTSEC-2024-0001", "title": "unsound API"}}],
+                "yanked": [{"kind": "yanked",
+                    "package": {"name": "gone", "version": "2.0.0"}, "advisory": null}]
+            }
+        });
+        let findings = parse_value(report.clone(), "Cargo.lock", Manager::Cargo).unwrap();
+        let mut got: Vec<(&str, Severity, &str, Option<&str>)> = findings
+            .iter()
+            .map(|f| {
+                (
+                    f.code.as_str(),
+                    f.severity,
+                    f.message.as_str(),
+                    f.current_version.as_deref(),
+                )
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "RUSTSEC-2024-0001",
+                    Severity::Moderate,
+                    "unsound API",
+                    Some("1.0.0")
+                ),
+                (
+                    "RUSTSEC-2024-0449",
+                    Severity::Info,
+                    "unsafe-libyaml is unmaintained",
+                    Some("0.2.11")
+                ),
+                (
+                    "advisory.yanked",
+                    Severity::Moderate,
+                    "gone is yanked",
+                    Some("2.0.0")
+                ),
+            ]
+        );
+        // `Deprecated` fails every gate, so these must not use it.
+        assert!(findings.iter().all(|f| f.kind == FindingKind::Advisory));
+        // Another manager's `warnings` key means something else.
+        assert_eq!(
+            parse_value(report, "composer.lock", Manager::Composer).unwrap(),
+            Vec::<Finding>::new()
+        );
+    }
+
+    /// Shape taken from `bundle-audit check --format json`.
+    #[test]
+    fn an_insecure_gem_source_is_a_finding_of_its_own() {
+        let report = serde_json::json!({
+            "version": "0.9.2",
+            "results": [
+                {"type": "insecure_source", "source": "http://user:pw@rubygems.org/"},
+                {"type": "unpatched_gem",
+                 "gem": {"name": "rack", "version": "1.0.0"},
+                 "advisory": {"id": "CVE-1", "title": "t", "criticality": "high"}}
+            ]
+        });
+        let findings = parse_value(report, "Gemfile.lock", Manager::Bundler).unwrap();
+        let mut codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        codes.sort_unstable();
+        assert_eq!(codes, ["CVE-1", "registry.unpinned"]);
+        let source = findings
+            .iter()
+            .find(|f| f.code == "registry.unpinned")
+            .unwrap();
+        assert_eq!(source.severity, Severity::High);
+        assert!(!source.message.contains("pw"), "{}", source.message);
     }
 }

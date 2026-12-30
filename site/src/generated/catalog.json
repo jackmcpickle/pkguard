@@ -236,7 +236,7 @@
       "kind": "config",
       "binary": "cargo",
       "auditArgv": [
-        "cargo",
+        "cargo-audit",
         "audit",
         "--json"
       ],
@@ -259,7 +259,9 @@
         "audit",
         "--format",
         "json",
-        "--locked"
+        "--locked",
+        "--no-plugins",
+        "--no-scripts"
       ],
       "lockfileNames": [
         "composer.lock"

@@ -1,0 +1,9 @@
+{
+  "name": "pkguard-release-tools",
+  "private": true,
+  "description": "Locked copy of the tool publish.yml runs with push access to main.",
+  "packageManager": "npm@11.19.0",
+  "devDependencies": {
+    "commit-and-tag-version": "13.6.3"
+  }
+}

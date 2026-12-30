@@ -31,6 +31,9 @@ node --test scripts/*.test.mjs scripts/*.test.cjs                          # rel
 - Managers live in one exhaustive `Manager` enum (`crates/pkguard-core/src/manager.rs`); add capabilities there, never in a side table. `Manager::ported()` must track the settings/advisories match arms.
 - Settings checks are organized by check family (`settings/checks/`), not by manager.
 - A manager's config file and format come from `Manager` (`config_format`, `write_target`). Never restate them in a check module.
+- A scan must be safe on an untrusted repo. npm, pnpm, yarn, bun and cargo-audit never run in it: `advisories/stage.rs` writes what they need into an empty directory. Do not add a file there, or pass repo text through unparsed, without a reason; `staged_audits_see_only_the_files_pkguard_wrote` pins the list. Do not move an audit back into the repo and block bad config instead: that was tried, and each review found another file the tool reads.
+- A child process starts from the allowlist in `child_env.rs`, never the inherited environment. A credential may be passed only where the repo cannot redirect it.
+- Never write a setting without checking a released version of the tool accepts it. Docs describe unreleased settings, and one unknown key stops yarn and uv from running.
 - The core has exactly two injection seams: `CommandRunner` (subprocesses) and `Clock` (the current date). Anything else that reaches outside the process needs a decision first.
 - The docs domain is pkguard.dev.
 - Lints live in the workspace `[lints]` table, not in a CI flag, so a bare `cargo clippy` matches CI. `pedantic` and `nursery` are denied. Silence a lint with `#[expect(..., reason = "...")]` at the narrowest scope that works — never a bare `#[allow]`.

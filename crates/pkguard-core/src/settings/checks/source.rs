@@ -15,6 +15,7 @@ pub fn npm_check(
     settings: &ResolvedSettings,
     npmrc: &BTreeMap<String, String>,
     npmrc_path: &Path,
+    pin: Option<&PackageManagerPin>,
 ) -> Vec<Finding> {
     let allows_non_registry = NON_REGISTRY_KEYS
         .iter()
@@ -37,9 +38,50 @@ pub fn npm_check(
                 ],
             ),
         )]
+    } else if settings.ignore_scripts {
+        npm_open_by_default(npmrc, npmrc_path, pin)
     } else {
         Vec::new()
     }
+}
+
+/// npm 12 blocks git and tarball-URL dependencies unless told otherwise; npm
+/// 11 allows them. Moderate, not high: nobody opened this up, and it only
+/// matters once a dependency uses such a source. The fix writes `root`, which
+/// keeps the project's own git dependencies working and blocks everyone else's.
+fn npm_open_by_default(
+    npmrc: &BTreeMap<String, String>,
+    npmrc_path: &Path,
+    pin: Option<&PackageManagerPin>,
+) -> Vec<Finding> {
+    if PackageManagerPin::at_least_or_unknown(pin, 12, 0) {
+        return Vec::new();
+    }
+    let unset: Vec<&str> = ["allow-git", "allow-remote"]
+        .into_iter()
+        .filter(|key| !npmrc.contains_key(*key))
+        .collect();
+    if unset.is_empty() {
+        return Vec::new();
+    }
+    vec![fixable_finding(
+        "source.non-registry",
+        format!(
+            "npm before 12 allows git and URL dependencies by default; set {}",
+            unset.join(" and ")
+        ),
+        Severity::Moderate,
+        npmrc_path,
+        Manager::Npm,
+        fix_for(
+            Manager::Npm,
+            npmrc_path,
+            unset
+                .iter()
+                .map(|key| ConfigEdit::set(*key, "root"))
+                .collect(),
+        ),
+    )]
 }
 
 #[must_use]

@@ -19,3 +19,10 @@ trustPolicy: no-downgrade
 trustPolicyIgnoreAfter: 129600
 verifyDepsBeforeRun: error
 registry: https://registry.npmjs.org/
+
+# svgo 4.1.0 (via astro) still asks for css-select 6, whose domutils 3 and
+# css-what 7 have open advisories. Drop these once svgo moves off them.
+overrides:
+  css-select: ^7.0.0
+  css-what: ^8.1.0
+  domutils: ^4.1.0

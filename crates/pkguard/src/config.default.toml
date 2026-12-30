@@ -14,6 +14,7 @@ preset = "standard"
 
 # managers = ["npm", "pnpm", "yarn", "bun", "uv", "cargo", "composer", "bundler", "maven", "gradle", "swiftpm", "cocoapods"]
 # jobs = 8
+# exclude = ["tests/fixtures/"]  # projects to leave out, as .gitignore patterns
 
 # [manager.npm]                  # per-manager override, beats [policy]
 # audit_level = "critical"

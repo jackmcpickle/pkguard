@@ -49,6 +49,10 @@ organised by family, not by manager: `min_age.rs` holds every manager's age
 check.
 _Defined in_: `crates/pkguard-core/src/settings/checks/`
 
+**Staged audit** — an audit run in an empty directory pkguard makes, holding the
+lockfile and a few facts parsed from the repo, so the repo cannot steer the tool.
+_Defined in_: `crates/pkguard-core/src/advisories/stage.rs`
+
 **Preset** — how strict to be: `relaxed`, `standard`, `strict`. A preset sets
 the thresholds that checks read.
 

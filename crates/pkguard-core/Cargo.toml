@@ -14,6 +14,7 @@ description = "Core scanning, policy, and advisory engine behind the pkguard CLI
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+tempfile = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 roxmltree = { workspace = true }
@@ -27,7 +28,6 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true
