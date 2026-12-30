@@ -12,6 +12,37 @@ fn npm_repo(root: &Path, name: &str) {
     fs::write(dir.join("package-lock.json"), format!("lock-{name}")).unwrap();
 }
 
+/// The suggestion is only worth making when `--fix` would act on it.
+#[test]
+fn a_repair_fix_would_refuse_is_not_promised() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join("package.json"), "{}").unwrap();
+    fs::write(dir.join("pnpm-lock.yaml"), "x").unwrap();
+    let run = |args: &[&str]| {
+        let output = scan_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(run(&[]).contains("Next: --fix"));
+    // A file `--fix` cannot parse.
+    fs::write(dir.join("pnpm-workspace.yaml"), "a: [\n").unwrap();
+    let text = run(&[]);
+    assert!(!text.contains("Next:"), "{text}");
+    // A project `--fix` leaves alone because its config is unusable.
+    fs::write(dir.join("pnpm-workspace.yaml"), "").unwrap();
+    fs::write(dir.join(".pkguard.toml"), "nope = 1\n").unwrap();
+    for args in [&[][..], &["--fix", "--force"][..]] {
+        let text = run(args);
+        assert!(text.contains("config.invalid"), "{text}");
+        assert!(!text.contains("Next:"), "{text}");
+    }
+}
+
 /// `human` was the name of the old text format. Scripts that pass it get the
 /// table rather than an error.
 #[test]
@@ -573,7 +604,7 @@ fn scan_no_audit_exits_zero_and_marks_audits_skipped() {
             .assert()
             .code(0),
     );
-    assert!(stdout.contains("not run"), "stdout was: {stdout}");
+    assert!(stdout.contains("npm: skipped"), "stdout was: {stdout}");
 }
 
 #[test]

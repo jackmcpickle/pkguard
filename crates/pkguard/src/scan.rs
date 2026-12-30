@@ -91,6 +91,7 @@ pub async fn run(args: ScanArgs) -> i32 {
             color: color_enabled(),
             width: terminal_width(terminal),
             scan_root,
+            fixing: args.fix,
         }))
     } else {
         Box::new(JsonReporter::new(terminal))

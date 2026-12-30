@@ -33,16 +33,6 @@ pub enum AuditStatus {
 }
 
 impl AuditStatus {
-    /// How an advisory table with no rows describes itself.
-    #[must_use]
-    pub const fn empty_label(self) -> &'static str {
-        match self {
-            Self::Audited => "none",
-            Self::Skipped => "not audited",
-            Self::Incomplete => "audit incomplete",
-        }
-    }
-
     /// Stable machine name for the JSON report.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

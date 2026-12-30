@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 /// Below this, a finding's fields are stacked into fewer columns.
 const WIDE: usize = 110;
 
+/// Below this, the projects table folds its counts into the result.
+const PROJECTS_WIDE: usize = 80;
+
 /// Run-scoped output settings. Per-project data is an argument, not a field:
 /// these values are true for the whole run.
 #[derive(Default)]
@@ -19,6 +22,8 @@ pub struct RenderOptions {
     pub color: bool,
     /// Terminal width; `None` when the output is not a terminal.
     pub width: Option<usize>,
+    /// `--fix` was passed, so suggesting it would be no help.
+    pub fixing: bool,
     /// What was scanned. Projects are named relative to it.
     pub scan_root: PathBuf,
 }
@@ -129,50 +134,57 @@ fn below_project(path: &Path, root: &Path) -> Option<String> {
 }
 
 fn projects_table(reports: &[ProjectReport], opts: &RenderOptions) -> String {
+    let narrow = opts.width.is_some_and(|width| width < PROJECTS_WIDE);
     let rows: Vec<Vec<Cell>> = reports
         .iter()
         .map(|report| {
             let blocking = report.blocking();
-            let result = match (blocking > 0, report.incomplete) {
-                (true, true) => Cell::styled("fail, incomplete", Style::new().red().bold()),
-                (true, false) => Cell::styled("fail", Style::new().red().bold()),
-                (false, true) => Cell::styled("incomplete", Style::new().yellow().bold()),
-                (false, false) => Cell::styled("pass", Style::new().green()),
+            let advice = report.findings.len() - blocking;
+            let (result, style) = match (blocking > 0, report.incomplete) {
+                (true, true) => ("fail, incomplete", Style::new().red().bold()),
+                (true, false) => ("fail", Style::new().red().bold()),
+                (false, true) => ("incomplete", Style::new().yellow().bold()),
+                (false, false) => ("pass", Style::new().green()),
             };
-            let managers: Vec<&str> = report.managers.iter().map(|m| m.manager.name()).collect();
+            let project = project_name(&report.root, opts).into();
+            let audits = audits(report).into();
+            if narrow {
+                let result = format!("{result}\n{blocking} blocking\n{advice} advice");
+                return vec![project, Cell::styled(result, style), audits];
+            }
             vec![
-                project_name(&report.root, opts).into(),
-                result,
-                managers.join("\n").into(),
-                audits(report).into(),
+                project,
+                Cell::styled(result, style),
+                audits,
                 blocking.to_string().into(),
-                (report.findings.len() - blocking).to_string().into(),
+                advice.to_string().into(),
                 policy(report).into(),
             ]
         })
         .collect();
-    render(
-        &[
-            "PROJECT", "RESULT", "MANAGER", "AUDIT", "BLOCKING", "ADVICE", "POLICY",
-        ],
-        &rows,
-        opts.width,
-        opts.color,
-    )
+    let headers: &[&str] = if narrow {
+        &["PROJECT", "RESULT", "AUDIT"]
+    } else {
+        &["PROJECT", "RESULT", "AUDIT", "BLOCKING", "ADVICE", "POLICY"]
+    };
+    render(headers, &rows, opts.width, opts.color)
 }
 
-/// One line per manager, lined up with the MANAGER column.
+/// Each manager with what became of its audit, one per line.
 fn audits(report: &ProjectReport) -> String {
-    let statuses: Vec<&str> = report
+    let lines: Vec<String> = report
         .managers
         .iter()
-        .map(|m| match m.audit {
-            AuditStatus::Audited => "done",
-            AuditStatus::Skipped => "not run",
-            AuditStatus::Incomplete => "failed",
+        .map(|m| {
+            let status = match m.audit {
+                AuditStatus::Audited => "done",
+                AuditStatus::Skipped => "skipped",
+                AuditStatus::Incomplete => "failed",
+            };
+            format!("{}: {status}", m.manager.name())
         })
         .collect();
-    statuses.join("\n")
+    lines.join("\n")
 }
 
 /// The preset, and the config files that shaped it.
@@ -195,7 +207,7 @@ fn findings_table(
 ) -> String {
     let narrow = opts.width.is_some_and(|width| width < WIDE);
     let mut headers = if narrow {
-        vec!["SEVERITY", "FINDING", "PROBLEM AND FIX"]
+        vec!["SEVERITY", "FINDING", "DETAILS"]
     } else {
         vec!["SEVERITY", "CODE", "WHERE", "PROBLEM", "FIX"]
     };
@@ -240,7 +252,7 @@ fn findings_table(
     render(&headers, &cells, opts.width, opts.color)
 }
 
-/// The package for an advisory, the file for a setting.
+/// The package and its manager for an advisory, the file for a setting.
 fn location(report: &ProjectReport, reported: &ReportedFinding) -> String {
     let finding = &reported.finding;
     let Some(package) = &finding.package else {
@@ -251,7 +263,11 @@ fn location(report: &ProjectReport, reported: &ReportedFinding) -> String {
         .current_version
         .as_ref()
         .map_or_else(String::new, |version| format!("@{version}"));
-    printable(&format!("{package}{version}"))
+    // `requests` is a package in more than one ecosystem.
+    let manager = finding
+        .manager
+        .map_or_else(String::new, |manager| format!(" ({})", manager.name()));
+    printable(&format!("{package}{version}{manager}"))
 }
 
 fn fix(reported: &ReportedFinding) -> String {
@@ -358,8 +374,7 @@ fn summary_lines(reports: &[ProjectReport], summary: &ScanSummary, opts: &Render
         summary.exit.code()
     );
     let repairable = blocking.iter().filter(|f| !f.changes.is_empty()).count();
-    let fixing = reports.iter().any(|r| r.applied.is_some());
-    if repairable > 0 && !fixing {
+    if repairable > 0 && !opts.fixing {
         let _ = writeln!(
             out,
             "Next: --fix repairs {repairable} of {} blocking. Add --dry-run to preview.",
@@ -455,6 +470,7 @@ mod tests {
             color: false,
             width,
             scan_root: PathBuf::from("/scan"),
+            fixing: reports.iter().any(|r| r.applied.is_some()),
         };
         document(reports, &summary, &opts)
     }
@@ -483,11 +499,11 @@ mod tests {
             text,
             "\
 Projects (1)
-┌─────────┬────────┬─────────┬───────┬──────────┬────────┬──────────┐
-│ PROJECT │ RESULT │ MANAGER │ AUDIT │ BLOCKING │ ADVICE │ POLICY   │
-├─────────┼────────┼─────────┼───────┼──────────┼────────┼──────────┤
-│ app     │ fail   │ npm     │ done  │ 1        │ 1      │ standard │
-└─────────┴────────┴─────────┴───────┴──────────┴────────┴──────────┘
+┌─────────┬────────┬───────────┬──────────┬────────┬──────────┐
+│ PROJECT │ RESULT │ AUDIT     │ BLOCKING │ ADVICE │ POLICY   │
+├─────────┼────────┼───────────┼──────────┼────────┼──────────┤
+│ app     │ fail   │ npm: done │ 1        │ 1      │ standard │
+└─────────┴────────┴───────────┴──────────┴────────┴──────────┘
 
 Advice (1)
 ┌──────────┬───────────────────┬────────┬───────────────────────────┬─────────┐
@@ -546,7 +562,7 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
     fn an_advisory_names_its_package_and_upgrade() {
         let text = show(&[report("app", vec![advisory("left-pad", Some("1.3.0"))])]);
         let cells = row(&text, "GHSA-1");
-        assert_eq!(cells[2], "left-pad@1.0.0");
+        assert_eq!(cells[2], "left-pad@1.0.0 (npm)");
         assert_eq!(cells[4], "upgrade to 1.3.0");
         // --fix does not upgrade packages, so it is not offered.
         assert!(!text.contains("Next:"), "{text}");
@@ -580,8 +596,7 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
         let text = show(&[app]);
         let cells = row(&text, "app");
         assert_eq!(cells[1], "incomplete");
-        assert_eq!(cells[2], "npm; uv; cargo");
-        assert_eq!(cells[3], "done; not run; failed");
+        assert_eq!(cells[2], "npm: done; uv: skipped; cargo: failed");
         assert!(text.contains("INCOMPLETE  1 project"), "{text}");
     }
 
@@ -638,15 +653,18 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
 
     #[test]
     fn the_whole_document_fits_a_narrow_terminal() {
-        let text = show_width(
-            &[
-                report("some/long/project/path", vec![repairable("a.b")]),
-                report("app", vec![advisory("a-package-with-a-long-name", None)]),
-            ],
-            Some(80),
-        );
-        for line in text.lines().filter(|l| l.starts_with(['│', '┌'])) {
-            assert!(unicode_width::UnicodeWidthStr::width(line) <= 80, "{line}");
+        let mut app = report("services/authentication-gateway", vec![repairable("a.b")]);
+        app.incomplete = true;
+        let reports = [
+            app,
+            report("app", vec![advisory("a-package-with-a-long-name", None)]),
+        ];
+        for width in [50, 60, 79, 80, 109, 110, 160] {
+            let text = show_width(&reports, Some(width));
+            for line in text.lines().filter(|l| l.starts_with(['│', '┌'])) {
+                let shown = unicode_width::UnicodeWidthStr::width(line);
+                assert!(shown <= width, "{shown} > {width}: {line}");
+            }
         }
     }
 
@@ -659,7 +677,7 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
             )],
             Some(80),
         );
-        assert!(text.contains("PROBLEM AND FIX"), "{text}");
+        assert!(text.contains("DETAILS"), "{text}");
         assert!(
             text.contains("│ integrity.verification-missing │"),
             "{text}"

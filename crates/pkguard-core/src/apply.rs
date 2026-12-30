@@ -122,11 +122,19 @@ pub fn plan_fixes(project: &Project, findings: &[Finding]) -> FixPlan {
     }
 }
 
-/// What `fix` would change, against the file as it is now. For showing a fix
-/// next to its finding; nothing is written.
+/// What `fix` would change, against the file as it is now.
+///
+/// For showing a fix next to its finding; nothing is written. Empty when
+/// `plan_fixes` would skip the file, so a repair is not promised that `--fix`
+/// then refuses.
 #[must_use]
 pub fn preview_fix(project_root: &Path, fix: &SettingsFix) -> Vec<PlannedChange> {
     let raw = std::fs::read_to_string(&fix.file).unwrap_or_default();
+    if is_forbidden_write(&fix.file, project_root)
+        || format::edit(fix.format, &raw, &fix.edits).is_err()
+    {
+        return Vec::new();
+    }
     changes_for(project_root, &fix.file, fix.format, &raw, &fix.edits)
 }
 

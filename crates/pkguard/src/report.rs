@@ -45,6 +45,8 @@ impl ProjectReport {
         preset: Preset,
         config_sources: Vec<PathBuf>,
     ) -> Self {
+        // `--fix` leaves a project alone while its config cannot be used.
+        let fixable = findings.iter().all(|f| f.code != "config.invalid");
         let findings = findings
             .into_iter()
             .map(|finding| ReportedFinding {
@@ -52,6 +54,7 @@ impl ProjectReport {
                 changes: finding
                     .fix
                     .as_ref()
+                    .filter(|_| fixable)
                     .map_or_else(Vec::new, |fix| preview_fix(&root, fix)),
                 finding,
             })

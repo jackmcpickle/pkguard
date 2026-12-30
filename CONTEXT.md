@@ -89,9 +89,9 @@ the project root), `Unparseable` (existing file could not be read), or
 `scan` function is the whole entry point.
 _Defined in_: `crates/pkguard-core/src/pipeline.rs`
 
-**Audit event** — what a scan streams: a project discovered, a manager
-finished, a project finished, and finally `Done`. Streaming is deliberate —
-results appear as they are ready, not batched at the end.
+**Audit event** — what a scan sends as it goes: a project discovered, a manager
+finished, a project finished, a config it could not use, and finally `Done`. The
+CLI uses them for progress; the report is printed once, at the end.
 
 **Scan summary** — the run-level tally and the exit code.
 
