@@ -1,4 +1,5 @@
 use crate::cli::{Format, PresetArg, ScanArgs};
+use crate::render::printable;
 use crate::report::{HumanReporter, JsonReporter, ProjectReport, Reporter};
 use pkguard_core::apply::Blocked;
 use pkguard_core::exec::TokioRunner;
@@ -117,6 +118,13 @@ pub async fn run(args: ScanArgs) -> i32 {
                         print!("{text}");
                     }
                 }
+            }
+            AuditEvent::ConfigInvalid { path, message } => {
+                eprintln!(
+                    "{}: {}\nnothing was scanned; fix the config file and run again",
+                    printable(&path.to_string_lossy()),
+                    printable(&message)
+                );
             }
             AuditEvent::Done(summary) => {
                 exit = summary.exit.code();

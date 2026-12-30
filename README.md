@@ -37,6 +37,21 @@ A missing binary does not skip settings. You still get the file findings plus a 
 
 **Port status:** settings checks and native advisory audits are live for **npm**, **pnpm**, **yarn Berry**, **bun**, **uv**, **cargo**, **composer**, and **bundler**. **maven**, **gradle**, and **SwiftPM** get settings checks and an advisory audit through `osv-scanner`. **CocoaPods** gets settings checks only: no advisory database covers pods. Yarn v1 is `pm.unsupported`. Poetry, pip, and Pipenv report `python.not-uv` instead of a live audit.
 
+## Scanning repos you do not trust
+
+A scan should be safe on a repo nobody has reviewed. Settings checks only read files. The live audit starts real package managers inside the repo, and several of them run code the repo supplies, so pkguard switches that off:
+
+| Manager | What the repo could run | How pkguard stops it |
+|---|---|---|
+| yarn | `yarnPath` and `plugins` in `.yarnrc.yml` | yarn is not shown the file. pkguard passes on `npmRegistryServer`, `npmAuditRegistry`, and the audit ignore lists itself |
+| pnpm | `.pnpmfile.cjs`, and the pnpm version `packageManager` names | the pnpmfile is ignored, and the pnpm on your `PATH` is used |
+| cargo | an `audit` alias in `.cargo/config.toml`, or a toolchain inside the repo | `cargo-audit` is run directly, and only when there is a `Cargo.lock` |
+| composer | plugins in `vendor/` | `--no-plugins --no-scripts` |
+
+Two limits to know about. pnpm still downloads any `configDependencies` the repo declares into its `node_modules`, without running them. And a repo chooses its own registry and `.pkguard.toml`, so a hostile repo can make its own result look clean, but not anyone else's: cached results belong to one project and its config. Use `--no-audit` to run no package manager at all.
+
+Because yarn does not see `.yarnrc.yml` or `~/.yarnrc.yml`, a private registry that needs a login has to get it from the environment (`YARN_NPM_AUTH_TOKEN`). Without it the audit fails and the run exits `2`.
+
 ## Install
 
 ```bash
@@ -51,7 +66,7 @@ cargo install --path crates/pkguard
 
 ### Audit tools
 
-Settings checks only read files. The live advisory audit shells out to one tool per manager, and that tool must be on `PATH`. Without it the manager gets `pm.missing-binary` and the run exits `2` (pass `--no-audit` to skip audits instead).
+Settings checks only read files. The live advisory audit shells out to one tool per manager, and that tool must be on `PATH`. Without it the manager gets a `pm.missing-binary` note and is reported as not audited, which does not fail the run. The exception is cargo: with `cargo` present but `cargo-audit` missing, the run is incomplete and exits `2`.
 
 | Manager | Binary on `PATH` | Audit command | Install |
 |---|---|---|---|
@@ -60,8 +75,8 @@ Settings checks only read files. The live advisory audit shells out to one tool 
 | yarn Berry | `yarn` | `yarn npm audit --json` | ships with yarn 2+ |
 | bun | `bun` | `bun audit --json` | ships with bun |
 | uv | `uv` | `uv audit --output-format json --frozen` | ships with uv |
-| cargo | `cargo` | `cargo audit --json` | `cargo install cargo-audit --locked` |
-| composer | `composer` | `composer audit --format json --locked` | ships with Composer 2.4+ |
+| cargo | `cargo` | `cargo-audit audit --json` | `cargo install cargo-audit --locked` |
+| composer | `composer` | `composer audit --format json --locked --no-plugins --no-scripts` | ships with Composer 2.4+ |
 | bundler | `bundle-audit` | `bundle-audit check --format json` | `gem install bundler-audit` |
 | maven | `osv-scanner` | `osv-scanner scan source --format json -L pom.xml` | `brew install osv-scanner` |
 | gradle | `osv-scanner` | `osv-scanner scan source --format json --recursive .` | `brew install osv-scanner` |
@@ -92,9 +107,9 @@ pkguard scan . --fix --force       # write even if git is dirty
 
 `--force` and `--dry-run` require `--fix`. `--fix` does not change exit-code rules: leftover findings still exit `1`.
 
-Exit code `0` means every project passed. `1` means a policy failure, either settings drift or an advisory at or above the preset's gate. `2` means the run was incomplete: a missing binary, an audit subprocess died, or no projects were found.
+Exit code `0` means every project passed. `1` means a policy failure, either settings drift or an advisory at or above the preset's gate. `2` means the run was incomplete: an audit failed, a config file could not be used, or no projects were found.
 
-Advisory results are cached by lockfile digest in the platform cache dir (override with `PKGUARD_CACHE_DIR`).
+Advisory results are cached per project in the platform cache dir, keyed on its path, lockfile, and config (override with `PKGUARD_CACHE_DIR`).
 
 ## What `--fix` writes
 
@@ -131,6 +146,7 @@ preset = "standard"          # relaxed | standard | strict
 managers = ["npm", "cargo"]  # limit which managers are audited
 jobs = 8
 audit = true                 # set false to skip live package-manager audits
+exclude = ["tests/fixtures/"]  # projects to leave out, as .gitignore patterns
 
 [policy]                     # overrides the preset's defaults
 ignore_scripts = true
@@ -148,7 +164,11 @@ apply = false                # let a future fix command write them (default: fal
 audit_level = "critical"
 ```
 
-Unknown keys are rejected, so typos fail loudly instead of being ignored.
+Unknown keys are rejected, so typos fail loudly instead of being ignored. A mistake in the user or scan-root config stops the scan with exit `2`. A mistake in one repo's config is a `config.invalid` finding there: that repo is still checked, `--fix` leaves it alone, and the run exits `2`.
+
+`managers` limits the scan to the ones it names; a project with none of them is left out, and a name pkguard does not know is a config error. `--jobs` beats `jobs`.
+
+`exclude` and `jobs` are read from the user and scan-root config only. A nested repo cannot take itself out of a scan.
 
 Set `registry` when installs should go through a company proxy; a committed pin that does not match emits `registry.mismatch`. Leave it unset and any pinned registry still passes.
 
@@ -170,7 +190,7 @@ A field only affects managers that have the setting it gates. For the rest it is
 
 | Field | Applies to |
 |---|---|
-| `min_release_age_days` | npm, pnpm, yarn, bun, uv, cargo, bundler |
+| `min_release_age_days` | npm, pnpm, yarn, bun, uv, cargo, composer, bundler |
 | `ignore_scripts` | npm, pnpm, yarn, bun, composer |
 | `require_pm_pin` | npm, pnpm, yarn, bun (`packageManager`); maven, gradle (the wrapper) |
 | `require_lockfile` | every manager except maven, which has no lockfile |
@@ -186,8 +206,9 @@ For npm today that means, read from `.npmrc` and `package.json`:
 | Family | Settings |
 |---|---|
 | install scripts | `ignore-scripts`, or `allowScripts` + `strict-allow-scripts`; `dangerously-allow-all-scripts` must not be `true` |
-| source restrictions | `allow-git` / `allow-remote`; `allow-file` / `allow-directory` must not be `all` |
-| release-age gate | `min-release-age` (days) |
+| source restrictions | `allow-git` / `allow-remote` / `allow-file` / `allow-directory` must not be `all`; before npm 12, `allow-git` and `allow-remote` must be set, because the default allows both (moderate) |
+| release-age gate | `min-release-age` (days); `min-release-age-exclude` must not be `*` |
+| TLS | `strict-ssl` must not be false |
 | audit gate | `audit-level` must meet the preset's gate |
 | lockfile | `package-lock.json` must be present |
 | registry pin | `registry` in `.npmrc` |
@@ -202,7 +223,8 @@ For pnpm, the same families are read from `pnpm-workspace.yaml` (not `.npmrc`):
 | release-age gate | `minimumReleaseAge` in minutes (pnpm 11 defaults to 1440); `minimumReleaseAgeStrict` must not be false; under strict, `minimumReleaseAgeIgnoreMissingTime` must be false |
 | audit gate | `audit.level` (or `auditLevel`) must meet the preset's gate |
 | lockfile | `pnpm-lock.yaml` must be present; `trustLockfile` must not be true; `verifyDepsBeforeRun` must be `error` |
-| provenance | `trustPolicy` must be `no-downgrade`; `trustPolicyIgnoreAfter` at least 90 days |
+| provenance | `trustPolicy` must be `no-downgrade`; `trustPolicyIgnoreAfter`, if set, at least 90 days (unset checks every version); `trustPolicyExclude` must not be `*` |
+| TLS | `strictSsl` must not be false |
 | registry pin | `registry` or `registries.default` |
 | manager pin | `packageManager` in `package.json` must start with `pnpm@` |
 
@@ -212,9 +234,9 @@ For yarn Berry, the same families are read from `.yarnrc.yml`:
 |---|---|
 | install scripts | `enableScripts` must be false (Yarn ≥4.14 defaults off) |
 | source restrictions | `approvedGitRepositories` must be an empty allowlist (Yarn ≥4.14) |
-| integrity | `checksumBehavior` must be `throw` if set; `enableStrictSsl` / `enableHardenedMode` must not be false |
-| release-age gate | `npmMinimalAgeGate` (Yarn ≥4.12 defaults to 1 week); `npmPreapprovedPackages` must not be `*` |
-| audit gate | `audit` / `npmAudit` / `enableNpmAudit` must not be false |
+| integrity | `checksumBehavior` must be `throw` if set; `enableStrictSsl` / `enableHardenedMode` must not be false; `enforceUnsafeHttp` must not be true; `unsafeHttpWhitelist` must not be `*` |
+| release-age gate | `npmMinimalAgeGate` (Yarn ≥4.15 defaults to 1 day; before that the default is none); `npmPreapprovedPackages` must not be `*` |
+| audit gate | `audit` / `npmAudit` / `enableNpmAudit` must not be false; yarn knows none of them, so `--fix` removes them |
 | lockfile | `yarn.lock` must be present |
 | registry pin | `npmRegistryServer` |
 | manager pin | `packageManager` must be `yarn@` major ≥ 2 |
@@ -223,7 +245,7 @@ For bun, from `bunfig.toml`:
 
 | Family | Settings |
 |---|---|
-| install scripts | restrict via `trustedDependencies`, `[install.security]`, or `ignoreScripts`; `install.auto` must not re-enable them |
+| install scripts | bun runs scripts only for a built-in trusted list; set `trustedDependencies` in `package.json` or `install.ignoreScripts` to replace it; `install.auto` must not install on the fly |
 | release-age gate | `install.minimumReleaseAge` in seconds |
 | lockfile | `bun.lock` or `bun.lockb` |
 | registry pin | `install.registry` or `install.registry.url` |
@@ -233,8 +255,9 @@ For uv, from `[tool.uv]` / `uv.toml`:
 
 | Family | Settings |
 |---|---|
-| release-age gate | `exclude-newer` must meet the preset (days, duration, or date); `exclude-newer-package` must not be `*` |
-| extra indexes | under strict, extra indexes require `index-strategy = "first-index"` |
+| release-age gate | `exclude-newer` must meet the preset: a duration with a unit (`"7 days"`, `P7D`) or a date; uv rejects a bare number; `exclude-newer-package` must not be `*` |
+| extra indexes | `index-strategy` must not be `unsafe-*`; under strict, set it to `first-index` when there is more than one index |
+| TLS | `allow-insecure-host` must only name this machine |
 | malware | `audit.malware-check` must be true on uv ≥ 0.11.31 |
 | lockfile | `uv.lock` must be present |
 
@@ -245,7 +268,7 @@ For cargo, from `.cargo/config.toml`:
 | Family | Settings |
 |---|---|
 | lockfile | `Cargo.lock` must be present |
-| release-age gate | `install.minimum-release-age` |
+| release-age gate | `registry.global-min-publish-age` (`"1 day"`; cargo 1.100 or later, older versions ignore it), or `registries.crates-io.min-publish-age` where set; `resolver.incompatible-publish-age` must not be `allow` |
 
 For composer, from `composer.json`:
 
@@ -254,6 +277,7 @@ For composer, from `composer.json`:
 | lockfile | `composer.lock` must be present |
 | install scripts | `config.allow-plugins` must not be `true` |
 | TLS / registry | `secure-http` on, `disable-tls` off; repository URLs must be https |
+| release-age gate | `config.policy.cooldown.period`, with `block` not false (Composer 2.11 or later; older versions ignore it without saying so) |
 | audit policy | advisories must not be `ignore`; `policy.advisories.block` and `policy.malware.block` default on |
 | source | `source-fallback` must not be true |
 
@@ -262,7 +286,7 @@ For bundler, from `.bundle/config`:
 | Family | Settings |
 |---|---|
 | lockfile | `Gemfile.lock` must be present |
-| release-age gate | `BUNDLE_COOLDOWN` in days |
+| release-age gate | `BUNDLE_COOLDOWN` in days, or `cooldown:` on every `source` in the Gemfile (Bundler 4.0.13 or later) |
 
 For maven, from the reactor's `pom.xml` files, `.mvn/maven.config`, `.mvn/wrapper/maven-wrapper.properties`, and a `settings.xml` in the project (the one `.mvn/maven.config` names with `-s`, else `settings.xml` or `.mvn/settings.xml`). `~/.m2/settings.xml` is never read, and nothing in `<servers>` is read. Maven has no lockfile, so there is no `lockfile.missing` and the manifest's versions are checked instead:
 
@@ -293,6 +317,7 @@ For SwiftPM, from `Package.swift` and `Package.resolved`. An Xcode app with no `
 | lockfile | `Package.resolved` must be present when any remote package is declared (`lockfile.missing`) |
 | source | no dependency may follow a `branch:` (`source.branch-ref`, moderate, high under strict) |
 | source | every resolved pin should carry a version (`source.unversioned`, info, moderate under strict): advisory databases cannot match a bare revision |
+| integrity | no committed command may pass `--resolver-fingerprint-checking warn` or `--resolver-signing-entity-checking warn` (`integrity.fingerprint-relaxed`, high); looks in `.github/workflows`, `ci_scripts`, `scripts`, `Makefile`, and `fastlane/Fastfile` |
 | TLS / registry | package URLs must not be `http://` or `git://` (`registry.unpinned`, high) |
 
 For CocoaPods, from `Podfile` and `Podfile.lock`:
@@ -301,17 +326,22 @@ For CocoaPods, from `Podfile` and `Podfile.lock`:
 |---|---|
 | lockfile | `Podfile.lock` must be present; every `pod` in the Podfile must appear under its `DEPENDENCIES` (`lockfile.out-of-sync`, moderate) |
 | source | a `:git` pod must pin `:tag` or `:commit` (`source.branch-ref`) |
+| registry | pods from trunk get a note that it has been read-only since December 2026 (`registry.deprecated`, info) |
 | registry | the Podfile must name its spec repos with `source` lines (`registry.unpinned`, info, high under strict); sources, `:git` and `:podspec` URLs must not be `http://` or `git://` (`registry.unpinned`, high) |
 
 Both manifests are read as text, not run, so a dependency built in Swift or Ruby logic is not seen.
+
+Lists of ignored advisories (pnpm `audit.ignore`, yarn `npmAuditIgnoreAdvisories` and `npmAuditExcludePackages`, uv `audit.ignore`, composer `policy.advisories`) are shown as `audit.exceptions` (info). A `*` there is `audit.disabled`, high.
 
 Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are stable across releases: new codes get added, but a released code is never renamed or removed, so anything keying off codes keeps working.
 
 ## Advisory audits
 
-When the manager's audit tool is present (see [Audit tools](#audit-tools)), pkguard runs it and reports advisories at or above the preset's gate. Results are cached by lockfile digest; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
+When the manager's audit tool is present (see [Audit tools](#audit-tools)), pkguard runs it and reports advisories at or above the preset's gate. Results are cached per project for 24 hours; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
+
+**cargo warnings are reported too.** `cargo audit` lists yanked, unsound, and unmaintained crates without failing. pkguard shows yanked (`advisory.yanked`) and unsound as moderate and the rest as info, so they fail only the strict gate or none.
 
 **Maven and Gradle advisories come from osv-scanner.** Neither has an audit of its own. osv-scanner groups a GHSA and its CVE twin, and pkguard reports the group once under its GHSA id. For Gradle it reads `gradle.lockfile` and `gradle/verification-metadata.xml`, not the build scripts.
 
@@ -340,7 +370,7 @@ Pushes to `main` that change the crates (or **Publish** → *Run workflow*) run 
 
 Publish then calls `.github/workflows/release.yml`: tests, a GitHub release whose notes come from the matching `CHANGELOG.md` section (or generated notes if that section is empty), and per-platform binaries. A `v*` tag that is not from that auto-release commit, or **Release** → *Run workflow*, does the same.
 
-The publish job needs `DEPLOY_KEY` so the release commit can land on `main` under branch rulesets. There is no npm publish. crates.io publishing uses [Trusted Publishing](https://crates.io/docs/trusted-publishing): both crates trust `publish.yml` and `release.yml` in this repo, and the job exchanges its GitHub OIDC token for a short-lived publish token, so there is no registry secret to rotate. After binaries upload, release rewrites [jackmcpickle/homebrew-pkguard](https://github.com/jackmcpickle/homebrew-pkguard) and pushes with `HOMEBREW_TAP_DEPLOY_KEY`.
+The release tool is locked in `scripts/release`, because that job can push to `main`. A ruleset blocks force-pushes to `main` and deleting it. Requiring pull requests as well would need a `DEPLOY_KEY` secret with a bypass, so that the release commit can still land; without that secret the job pushes with `GITHUB_TOKEN`. There is no npm publish. crates.io publishing uses [Trusted Publishing](https://crates.io/docs/trusted-publishing): both crates trust `publish.yml` and `release.yml` in this repo, and the job exchanges its GitHub OIDC token for a short-lived publish token, so there is no registry secret to rotate. After binaries upload, release rewrites [jackmcpickle/homebrew-pkguard](https://github.com/jackmcpickle/homebrew-pkguard) and pushes with `HOMEBREW_TAP_DEPLOY_KEY`.
 
 ## License
 

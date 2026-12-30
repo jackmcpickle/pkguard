@@ -58,6 +58,19 @@ pub fn is_star(value: &Yaml) -> bool {
     as_str(value) == Some("*")
 }
 
+/// The strings in a sequence. Anything else in it is skipped.
+#[must_use]
+pub fn string_list(value: Option<&Yaml>) -> Vec<String> {
+    value
+        .and_then(Value::as_sequence)
+        .map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+}
+
 fn to_yaml(value: &ConfigValue) -> Value {
     match value {
         ConfigValue::Str(s) => Value::String(s.clone()),

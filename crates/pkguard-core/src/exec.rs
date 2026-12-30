@@ -15,7 +15,17 @@ pub struct CommandOutput {
 /// (package-manager audits, git) goes through this trait.
 #[async_trait]
 pub trait CommandRunner: Send + Sync {
-    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput>;
+    /// Run `argv` in `cwd` with `env` added to the inherited environment.
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+    ) -> std::io::Result<CommandOutput>;
+
+    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput> {
+        self.run_with_env(argv, &[], cwd).await
+    }
 
     /// Preflight check: is this binary invocable? Missing binaries become a
     /// `pm.missing-binary` info finding rather than a failed audit.
@@ -26,12 +36,18 @@ pub struct TokioRunner;
 
 #[async_trait]
 impl CommandRunner for TokioRunner {
-    async fn run(&self, argv: &[String], cwd: &Path) -> std::io::Result<CommandOutput> {
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+    ) -> std::io::Result<CommandOutput> {
         let (program, rest) = argv
             .split_first()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"))?;
         let output = tokio::process::Command::new(program)
             .args(rest)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output()
@@ -51,6 +67,9 @@ impl CommandRunner for TokioRunner {
     }
 }
 
+/// Environment variables added to one command.
+pub type ExtraEnv = Vec<(String, String)>;
+
 /// Test double: replays canned output keyed by argv.
 ///
 /// Unknown argv errors like a missing binary would. Call history is shared
@@ -60,6 +79,7 @@ impl CommandRunner for TokioRunner {
 pub struct CannedRunner {
     responses: Arc<Mutex<HashMap<Vec<String>, CommandOutput>>>,
     calls: Arc<Mutex<Vec<Vec<String>>>>,
+    envs: Arc<Mutex<Vec<ExtraEnv>>>,
 }
 
 impl CannedRunner {
@@ -93,12 +113,29 @@ impl CannedRunner {
     pub fn run_calls(&self) -> Vec<Vec<String>> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The environment added to each `run_calls` entry, in the same order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the call log is poisoned by another thread panicking while
+    /// holding the lock.
+    #[must_use]
+    pub fn run_envs(&self) -> Vec<ExtraEnv> {
+        self.envs.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl CommandRunner for CannedRunner {
-    async fn run(&self, argv: &[String], _cwd: &Path) -> std::io::Result<CommandOutput> {
+    async fn run_with_env(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        _cwd: &Path,
+    ) -> std::io::Result<CommandOutput> {
         self.calls.lock().unwrap().push(argv.to_vec());
+        self.envs.lock().unwrap().push(env.to_vec());
         self.responses
             .lock()
             .unwrap()

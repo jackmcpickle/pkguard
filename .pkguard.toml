@@ -1,0 +1,2 @@
+# pkguard audits its own repo in CI. The fixtures are deliberately bad repos.
+exclude = ["crates/pkguard-core/tests/fixtures/"]

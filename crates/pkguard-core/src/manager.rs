@@ -46,6 +46,15 @@ fn int_prefix(part: &str) -> Option<i64> {
     }
 }
 
+/// A `.yarnrc.yml` stand-in nobody can create ahead of time.
+fn unguessable_rc_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nonce = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!(".pkguard-no-config-{nonce:016x}.yml")
+}
+
 impl PackageManagerPin {
     pub fn parse(field: &str) -> Option<Self> {
         let at = field.find('@')?;
@@ -194,9 +203,21 @@ impl Manager {
             Self::Yarn => Some(vec!["yarn", "npm", "audit", "--json"]),
             Self::Bun => Some(vec!["bun", "audit", "--json"]),
             Self::Uv => Some(vec!["uv", "audit", "--output-format", "json", "--frozen"]),
-            Self::Cargo => Some(vec!["cargo", "audit", "--json"]),
+            // Not `cargo audit`: a repo's `.cargo/config.toml` can alias
+            // `audit` to `run`, and its `rust-toolchain.toml` can point the
+            // rustup `cargo` proxy at a toolchain inside the repo.
+            Self::Cargo => Some(vec!["cargo-audit", "audit", "--json"]),
             Self::Bundler => Some(vec!["bundle-audit", "check", "--format", "json"]),
-            Self::Composer => Some(vec!["composer", "audit", "--format", "json", "--locked"]),
+            // Plugins are code from the repo's own `vendor/` directory.
+            Self::Composer => Some(vec![
+                "composer",
+                "audit",
+                "--format",
+                "json",
+                "--locked",
+                "--no-plugins",
+                "--no-scripts",
+            ]),
             // Maven has no audit command. osv-scanner v2 reads `pom.xml`
             // directly and resolves the transitive graph itself; `-L` scans
             // exactly that manifest, where `-r .` would also pick up every
@@ -234,6 +255,56 @@ impl Manager {
                 "--lockfile",
             ]),
             Self::Poetry | Self::Pip | Self::Pipenv | Self::Cocoapods => None,
+        }
+    }
+
+    /// Environment that stops this manager running code the scanned repo
+    /// supplies. A scan has to be safe on a repo nobody has reviewed yet.
+    ///
+    /// - pnpm loads `.pnpmfile.cjs` for every command, and downloads and runs
+    ///   whichever pnpm `packageManager` names from the registry the repo's
+    ///   `.npmrc` names. pnpm 10 and older read `npm_config_*`, 11 and later
+    ///   `pnpm_config_*`.
+    /// - yarn runs `yarnPath` and `plugins` from `.yarnrc.yml`. Pointing it at
+    ///   a config name that does not exist is the one switch that covers both.
+    ///   The name is random so that a repo cannot supply that file.
+    #[must_use]
+    pub fn isolation_env(self) -> Vec<(String, String)> {
+        let fixed = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        match self {
+            Self::Pnpm => fixed(&[
+                ("pnpm_config_ignore_pnpmfile", "true"),
+                ("npm_config_ignore_pnpmfile", "true"),
+                ("pnpm_config_pm_on_fail", "ignore"),
+                ("npm_config_manage_package_manager_versions", "false"),
+            ]),
+            Self::Yarn => vec![("YARN_RC_FILENAME".to_string(), unguessable_rc_name())],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Files besides the lockfile that change what the audit reports: which
+    /// registry it asks and which advisories it leaves out. They are part of
+    /// the advisory cache key, along with `config_names`.
+    #[must_use]
+    pub const fn audit_input_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Npm | Self::Pnpm | Self::Bun => &[".npmrc", "package.json"],
+            Self::Yarn => &["package.json"],
+            Self::Cargo => &[".cargo/audit.toml"],
+            Self::Bundler => &[".bundler-audit.yml"],
+            Self::Maven | Self::Gradle | Self::SwiftPm => &["osv-scanner.toml"],
+            Self::Uv
+            | Self::Composer
+            | Self::Cocoapods
+            | Self::Poetry
+            | Self::Pip
+            | Self::Pipenv => &[],
         }
     }
 
@@ -312,12 +383,16 @@ impl Manager {
     /// Gradle project into an exit-2 run; a Swift package with only local
     /// dependencies never gets a `Package.resolved` at all.
     ///
+    /// `cargo-audit` without a `Cargo.lock` asks `cargo` to generate one, which
+    /// writes to the repo and brings back the toolchain override that running
+    /// `cargo-audit` directly avoids.
+    ///
     /// Every manager that `audit_appends_lockfile` is one of these: there is
     /// no path to append without a lockfile. Maven is not: osv-scanner reads
     /// its `pom.xml` directly.
     #[must_use]
     pub const fn audit_requires_lockfile(self) -> bool {
-        matches!(self, Self::Gradle | Self::SwiftPm)
+        matches!(self, Self::Gradle | Self::SwiftPm | Self::Cargo)
     }
 
     /// True when the audit is osv-scanner, whose exit status 128 means "no
@@ -697,14 +772,22 @@ mod tests {
                 Manager::Uv,
                 vec!["uv", "audit", "--output-format", "json", "--frozen"],
             ),
-            (Manager::Cargo, vec!["cargo", "audit", "--json"]),
+            (Manager::Cargo, vec!["cargo-audit", "audit", "--json"]),
             (
                 Manager::Bundler,
                 vec!["bundle-audit", "check", "--format", "json"],
             ),
             (
                 Manager::Composer,
-                vec!["composer", "audit", "--format", "json", "--locked"],
+                vec![
+                    "composer",
+                    "audit",
+                    "--format",
+                    "json",
+                    "--locked",
+                    "--no-plugins",
+                    "--no-scripts",
+                ],
             ),
             (
                 Manager::Maven,

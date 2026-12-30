@@ -1,15 +1,48 @@
 use crate::clock::{Clock, SystemClock};
 use crate::findings::Finding;
+use crate::manager::Manager;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// Bumped when the key or the stored shape changes, so older entries miss.
+const KEY_VERSION: &str = "v2";
+
+/// The cache key for one project's audit.
+///
+/// The lockfile alone is not enough. The answer also depends on the repo it
+/// came from: its config picks the registry and can leave advisories out. Keyed
+/// on the lockfile alone, one repo could store "clean" for every other repo
+/// with the same lockfile. The project path keeps repos apart, and the config
+/// files keep apart two repos checked out to the same path in turn, as in CI.
 #[must_use]
-pub fn lockfile_digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+pub fn audit_key(manager: Manager, project_root: &Path, lockfile: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    // Length-prefixed, so one field cannot run into the next.
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(KEY_VERSION.as_bytes());
+    field(manager.name().as_bytes());
+    let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    field(root.to_string_lossy().as_bytes());
+    field(lockfile);
+    for name in manager
+        .config_names()
+        .iter()
+        .chain(manager.audit_input_names())
+    {
+        // An absent file adds nothing; the name keeps two files apart.
+        if let Ok(body) = std::fs::read(project_root.join(name)) {
+            field(name.as_bytes());
+            field(&body);
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -18,7 +51,7 @@ struct Envelope {
     findings: Vec<Finding>,
 }
 
-/// Filesystem cache of parsed advisory findings, keyed by lockfile digest.
+/// Filesystem cache of parsed advisory findings, keyed by [`audit_key`].
 ///
 /// Owns its TTL and its clock: callers used to pass the TTL on every `get`,
 /// which had exactly one legal value in production.
@@ -102,12 +135,46 @@ mod tests {
         }
     }
 
+    fn repo(root: &Path, npmrc: &str) -> String {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(".npmrc"), npmrc).unwrap();
+        audit_key(Manager::Npm, root, b"lock")
+    }
+
     #[test]
-    fn lockfile_digest_is_sha256_hex() {
-        assert_eq!(
-            lockfile_digest(b"hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    fn the_same_project_keeps_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = repo(tmp.path(), "audit=true");
+        assert_eq!(key, repo(tmp.path(), "audit=true"));
+        assert_eq!(key.len(), 64);
+    }
+
+    #[test]
+    fn repos_with_the_same_lockfile_do_not_share_a_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_ne!(
+            repo(&tmp.path().join("a"), "audit=true"),
+            repo(&tmp.path().join("b"), "audit=true")
         );
+    }
+
+    /// CI checks different branches out to one path, so the path alone does
+    /// not separate a hostile checkout from the clean one after it.
+    #[test]
+    fn a_config_change_at_the_same_path_changes_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_ne!(
+            repo(tmp.path(), "registry=https://evil.example"),
+            repo(tmp.path(), "registry=https://registry.npmjs.org")
+        );
+    }
+
+    #[test]
+    fn the_manager_and_lockfile_are_part_of_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = |manager, lock: &[u8]| audit_key(manager, tmp.path(), lock);
+        assert_ne!(key(Manager::Npm, b"a"), key(Manager::Npm, b"b"));
+        assert_ne!(key(Manager::Npm, b"a"), key(Manager::Bun, b"a"));
     }
 
     #[test]

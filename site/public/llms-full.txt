@@ -118,7 +118,7 @@ By language:
 Each manager maps to its own lockfile, config file, and audit command. For
 example npm uses `package-lock.json`, `.npmrc`, and `npm audit --json`; pnpm
 uses `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and `pnpm audit --json`; cargo
-uses `Cargo.lock` and `cargo audit`.
+uses `Cargo.lock` and `cargo-audit audit --json`.
 
 Manager profiles: https://pkguard.dev/docs/managers
 
@@ -145,6 +145,9 @@ The config file is named `.pkguard.toml`.
 Search order: pkguard reads the user config, then `.pkguard.toml` at the scan
 root, then `.pkguard.toml` in each repo. Closer files win. Command-line flags
 win over every file.
+
+A mistake in the user or scan-root config stops the scan with exit code 2.
+`exclude` takes `.gitignore`-style patterns for projects to leave out.
 
 Config reference: https://pkguard.dev/docs/config
 
@@ -181,7 +184,10 @@ reads committed settings and runs each manager's own audit.
 **Is it safe to run?**
 Yes. `pkguard scan` never writes files. Writing only happens when you pass
 `--fix`, and `--fix` refuses to run on a dirty git tree unless you add
-`--force`. Use `--fix --dry-run` to preview the changes.
+`--force`. Use `--fix --dry-run` to preview the changes. The live audit runs
+package managers inside the repo with repo-supplied code (yarn `yarnPath` and
+plugins, pnpm pnpmfiles, cargo aliases, composer plugins) switched off. Pass
+`--no-audit` to run no package manager at all.
 
 **Does it cost anything?**
 No. pkguard is free and open source under the MIT license. There is no paid

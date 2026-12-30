@@ -23,6 +23,22 @@ pub fn parse(raw: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Every value of a key that may repeat, as `key=a` or `key[]=a`. `parse` keeps
+/// only the last one.
+#[must_use]
+pub fn values(raw: &str, key: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with(['#', ';']))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, _)| {
+            let name = name.trim();
+            name.strip_suffix("[]").unwrap_or(name) == key
+        })
+        .map(|(_, value)| value.trim().trim_matches('"').to_string())
+        .collect()
+}
+
 /// npmrc is flat, so values are always scalars. Lists and tables are not
 /// expressible; JSON is the least-wrong fallback and no check emits one.
 #[must_use]

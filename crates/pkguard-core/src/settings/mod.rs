@@ -157,7 +157,7 @@ mod tests {
         .unwrap();
         fs::write(
             fx.root.join("package.json"),
-            r#"{"packageManager": "npm@11.0.0"}"#,
+            r#"{"packageManager": "npm@12.0.0"}"#,
         )
         .unwrap();
         assert_eq!(audit(&fx, "preset = \"standard\""), Vec::<Finding>::new());
@@ -298,7 +298,6 @@ mod tests {
                 "audit.disabled",
                 "lockfile.run-verify",
                 "pm.unpinned",
-                "provenance.ignore-after",
                 "provenance.no-downgrade",
                 "registry.unpinned",
                 "scripts.unrestricted",
@@ -533,7 +532,7 @@ registry: https://registry.npmjs.org/
         let fx = yarn_fixture();
         fs::write(
             fx.root.join("package.json"),
-            r#"{"packageManager": "yarn@4.14.0"}"#,
+            r#"{"packageManager": "yarn@4.15.0"}"#,
         )
         .unwrap();
         fs::write(
@@ -588,7 +587,7 @@ registry: https://registry.npmjs.org/
                 .find(|f| f.code == "scripts.unrestricted")
                 .unwrap()
                 .severity,
-            Severity::High
+            Severity::Info
         );
     }
 
@@ -654,7 +653,7 @@ registry: https://registry.npmjs.org/
         let fx = uv_fixture();
         fs::write(
             fx.root.join("pyproject.toml"),
-            "[tool.uv]\nexclude-newer = 1\n\n[tool.uv.audit]\nmalware-check = true\n",
+            "[tool.uv]\nexclude-newer = \"1 day\"\n\n[tool.uv.audit]\nmalware-check = true\n",
         )
         .unwrap();
         assert_eq!(
@@ -718,7 +717,7 @@ registry: https://registry.npmjs.org/
         fs::create_dir_all(fx.root.join(".cargo")).unwrap();
         fs::write(
             fx.root.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = 1440\n",
+            "[registry]\nglobal-min-publish-age = \"1 day\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -745,11 +744,11 @@ registry: https://registry.npmjs.org/
     }
 
     #[test]
-    fn bare_composer_repo_uses_secure_defaults() {
+    fn bare_composer_repo_lacks_only_the_cooldown() {
         let fx = composer_fixture();
         assert_eq!(
-            audit_named(&fx, &composer_manager(&fx.root), "composer"),
-            Vec::<Finding>::new()
+            codes(&audit_named(&fx, &composer_manager(&fx.root), "composer")),
+            vec!["min-age.disabled"]
         );
     }
 
@@ -766,6 +765,7 @@ registry: https://registry.npmjs.org/
             codes(&findings),
             vec![
                 "audit.disabled",
+                "min-age.disabled",
                 "registry.unpinned",
                 "scripts.unrestricted",
                 "source-fallback.enabled",
@@ -1399,12 +1399,11 @@ let package = Package(
     }
 
     #[test]
-    fn compliant_cocoapods_app_is_clean() {
+    fn compliant_cocoapods_app_is_only_told_trunk_is_frozen() {
         let fx = cocoapods_fixture(PODFILE_OK, Some(PODFILE_LOCK_OK));
-        assert_eq!(
-            audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods"),
-            Vec::<Finding>::new()
-        );
+        let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
+        assert_eq!(codes(&findings), vec!["registry.deprecated"]);
+        assert_eq!(findings[0].severity, Severity::Info);
     }
 
     #[test]
@@ -1436,7 +1435,11 @@ let package = Package(
         let findings = audit_named(&fx, &cocoapods_manager(&fx.root), "cocoapods");
         assert_eq!(
             codes(&findings),
-            vec!["lockfile.missing", "registry.unpinned"]
+            vec![
+                "lockfile.missing",
+                "registry.deprecated",
+                "registry.unpinned"
+            ]
         );
         let by_code = |c: &str| findings.iter().find(|f| f.code == c).unwrap();
         assert_eq!(
@@ -1541,12 +1544,12 @@ let package = Package(
         let fx = bun_fixture();
         fs::write(
             fx.root.join("package.json"),
-            r#"{"packageManager": "bun@1.3.13"}"#,
+            r#"{"packageManager": "bun@1.3.13", "trustedDependencies": ["foo"]}"#,
         )
         .unwrap();
         fs::write(
             fx.root.join("bunfig.toml"),
-            "trustedDependencies = [\"foo\"]\n\n[install]\nregistry = \"https://registry.npmjs.org/\"\nminimumReleaseAge = 86400\n",
+            "[install]\nregistry = \"https://registry.npmjs.org/\"\nminimumReleaseAge = 86400\n",
         )
         .unwrap();
         assert_eq!(
@@ -1555,7 +1558,7 @@ let package = Package(
         );
         fs::write(
             fx.root.join("bunfig.toml"),
-            "trustedDependencies = [\"foo\"]\n\n[install]\nregistry = \"https://registry.npmjs.org/\"\nminimumReleaseAge = 43200\n",
+            "[install]\nregistry = \"https://registry.npmjs.org/\"\nminimumReleaseAge = 43200\n",
         )
         .unwrap();
         assert!(
@@ -1564,12 +1567,12 @@ let package = Package(
     }
 
     #[test]
-    fn cargo_duration_strings_and_legacy_config_match_ts() {
+    fn cargo_duration_strings_and_legacy_config() {
         let fx = cargo_fixture();
         fs::create_dir_all(fx.root.join(".cargo")).unwrap();
         fs::write(
             fx.root.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = \"1d\"\n",
+            "[registry]\nglobal-min-publish-age = \"1 day\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -1578,7 +1581,7 @@ let package = Package(
         );
         fs::write(
             fx.root.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = \"1 week\"\n",
+            "[registry]\nglobal-min-publish-age = \"1 week\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -1587,14 +1590,14 @@ let package = Package(
         );
         fs::write(
             fx.root.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = \"12h\"\n",
+            "[registry]\nglobal-min-publish-age = \"12 hours\"\n",
         )
         .unwrap();
         assert!(codes(&audit_named(&fx, &cargo_manager(&fx.root), "cargo"))
             .contains(&"min-age.disabled"));
         fs::write(
             fx.root.join(".cargo/config.toml"),
-            "[install]\nminimum-release-age = 10080\n",
+            "[registry]\nglobal-min-publish-age = \"7 days\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -1605,7 +1608,7 @@ let package = Package(
         fs::remove_file(fx.root.join(".cargo/config.toml")).unwrap();
         fs::write(
             fx.root.join(".cargo/config"),
-            "[install]\nminimum-release-age = \"1d\"\n",
+            "[registry]\nglobal-min-publish-age = \"1 day\"\n",
         )
         .unwrap();
         let no_path = DetectedManager {
@@ -1613,6 +1616,60 @@ let package = Package(
             ..cargo_manager(&fx.root)
         };
         assert_eq!(audit_named(&fx, &no_path, "cargo"), Vec::<Finding>::new());
+    }
+
+    fn cargo_with_config(config: &str) -> (Fixture, Vec<Finding>) {
+        let fx = cargo_fixture();
+        fs::create_dir_all(fx.root.join(".cargo")).unwrap();
+        fs::write(fx.root.join(".cargo/config.toml"), config).unwrap();
+        let findings = audit_named(&fx, &cargo_manager(&fx.root), "cargo");
+        (fx, findings)
+    }
+
+    /// The config `--fix` leaves behind for a single finding.
+    fn fixed_config(config: &str, findings: &[Finding]) -> String {
+        let fix = findings[0].fix.as_ref().expect("fixable");
+        crate::format::edit(fix.format, config, &fix.edits).unwrap()
+    }
+
+    #[test]
+    fn the_cargo_key_cargo_never_read_is_flagged_and_replaced() {
+        let config = "[install]\nminimum-release-age = \"1 week\"\n";
+        let (_fx, findings) = cargo_with_config(config);
+        assert_eq!(codes(&findings), vec!["min-age.disabled"]);
+        let fixed = fixed_config(config, &findings);
+        assert!(!fixed.contains("minimum-release-age"), "{fixed}");
+        let (_fx, after) = cargo_with_config(&fixed);
+        assert_eq!(after, Vec::<Finding>::new(), "{fixed}");
+    }
+
+    #[test]
+    fn cargo_overrides_that_defeat_the_gate_are_flagged_and_fixed() {
+        for config in [
+            "[registry]\nglobal-min-publish-age = \"7 days\"\n[resolver]\nincompatible-publish-age = \"allow\"\n",
+            "[registry]\nglobal-min-publish-age = \"7 days\"\n[registries.crates-io]\nmin-publish-age = \"0\"\n",
+        ] {
+            let (_fx, findings) = cargo_with_config(config);
+            assert_eq!(codes(&findings), vec!["min-age.disabled"], "{config}");
+            let fixed = fixed_config(config, &findings);
+            assert!(fixed.contains("7 days"), "a longer gate is kept: {fixed}");
+            let (_fx, after) = cargo_with_config(&fixed);
+            assert_eq!(after, Vec::<Finding>::new(), "{fixed}");
+        }
+    }
+
+    #[test]
+    fn uv_fix_writes_a_duration_uv_can_parse() {
+        let fx = uv_fixture();
+        let findings = audit_named(&fx, &uv_manager(&fx.root), "uv");
+        let min_age = findings
+            .iter()
+            .find(|f| f.code == "min-age.disabled")
+            .unwrap();
+        assert_eq!(
+            min_age.fix.as_ref().unwrap().edits,
+            vec![ConfigEdit::set("tool.uv.exclude-newer", "1 day")]
+        );
     }
 
     #[test]
@@ -1651,7 +1708,7 @@ let package = Package(
         let fx = composer_fixture();
         fs::write(
             fx.root.join("composer.json"),
-            r#"{"config":{"allow-plugins":{"php-http/discovery":true}}}"#,
+            r#"{"config":{"allow-plugins":{"php-http/discovery":true},"policy":{"cooldown":{"period":"7 days"}}}}"#,
         )
         .unwrap();
         assert_eq!(

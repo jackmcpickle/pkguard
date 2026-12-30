@@ -49,6 +49,10 @@ organised by family, not by manager: `min_age.rs` holds every manager's age
 check.
 _Defined in_: `crates/pkguard-core/src/settings/checks/`
 
+**Isolation** — running a manager's audit without letting the scanned repo supply
+code to it. Each manager states its own switches.
+_Defined in_: `Manager::audit_argv` and `Manager::isolation_env`
+
 **Preset** — how strict to be: `relaxed`, `standard`, `strict`. A preset sets
 the thresholds that checks read.
 

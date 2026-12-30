@@ -254,40 +254,54 @@ fn bun_deny_scripts(bunfig: &TomlValue, install: Option<&toml::Table>) -> bool {
     top || nested
 }
 
-fn bun_has_trusted(bunfig: &toml::Value, install: Option<&toml::Table>) -> bool {
-    bunfig.get("trustedDependencies").is_some()
-        || install.is_some_and(|table| table.get("trustedDependencies").is_some())
-}
-
+/// Bun runs dependency scripts only for an allowlist.
+///
+/// That is `trustedDependencies` in `package.json`, or a list built into bun
+/// when the key is absent. Only `install.auto` turning auto-install on is
+/// unsafe; having no list of your own is reliance on a default.
 pub fn bun_check(
     settings: &ResolvedSettings,
     bunfig: &toml::Value,
+    manifest: Option<&serde_json::Value>,
     bunfig_path: &Path,
 ) -> Vec<Finding> {
     if !settings.ignore_scripts {
         return Vec::new();
     }
     let install = bunfig.get("install").and_then(toml::Value::as_table);
-    let unrestricted = bun_auto_allows_scripts(install.and_then(|t| t.get("auto")))
-        || (!bun_has_trusted(bunfig, install)
-            && install.is_none_or(|t| t.get("security").and_then(toml::Value::as_table).is_none())
-            && !bun_deny_scripts(bunfig, install));
-    if unrestricted {
-        vec![fixable_finding(
+    let fix = fix_for(
+        Manager::Bun,
+        bunfig_path,
+        vec![ConfigEdit::set("install.ignoreScripts", true)],
+    );
+    if bun_auto_allows_scripts(install.and_then(|t| t.get("auto"))) {
+        return vec![fixable_finding(
             "scripts.unrestricted",
-            "bun scripts must be restricted",
+            "bun install.auto must not install packages on the fly",
             Severity::High,
             bunfig_path,
             Manager::Bun,
             fix_for(
                 Manager::Bun,
                 bunfig_path,
-                vec![ConfigEdit::set("install.ignoreScripts", true)],
+                vec![ConfigEdit::set("install.auto", "disable")],
             ),
-        )]
-    } else {
-        Vec::new()
+        )];
     }
+    let has_allowlist = manifest
+        .and_then(|m| m.get("trustedDependencies"))
+        .is_some_and(serde_json::Value::is_array);
+    if has_allowlist || bun_deny_scripts(bunfig, install) {
+        return Vec::new();
+    }
+    vec![fixable_finding(
+        "scripts.unrestricted",
+        "bun runs scripts for its built-in trusted list; set trustedDependencies in package.json to choose your own",
+        default_reliance_severity(settings.preset),
+        bunfig_path,
+        Manager::Bun,
+        fix,
+    )]
 }
 
 #[must_use]
@@ -314,17 +328,6 @@ pub fn composer_check(
     }
 }
 
-fn yaml_string_seq(value: Option<&Yaml>) -> Vec<String> {
-    value
-        .and_then(Yaml::as_sequence)
-        .map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-}
-
 fn yaml_bool_table(value: Option<&Yaml>) -> BTreeMap<String, ConfigValue> {
     let Some(map) = value.and_then(Yaml::as_mapping) else {
         return BTreeMap::new();
@@ -341,7 +344,7 @@ fn yaml_bool_table(value: Option<&Yaml>) -> BTreeMap<String, ConfigValue> {
 fn pnpm_build_edits(yaml: &Yaml) -> Vec<ConfigEdit> {
     let mut allow_builds = yaml_bool_table(yaml::get(yaml, "allowBuilds"));
     let merge = |allow_builds: &mut BTreeMap<String, ConfigValue>, key: &str, allowed: bool| {
-        for name in yaml_string_seq(yaml::get(yaml, key)) {
+        for name in yaml::string_list(yaml::get(yaml, key)) {
             allow_builds
                 .entry(name)
                 .or_insert(ConfigValue::Bool(allowed));

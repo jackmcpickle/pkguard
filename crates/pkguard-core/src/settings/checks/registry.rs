@@ -1,9 +1,10 @@
 use super::{
-    default_reliance_severity, fixable_finding, pin_severity, setting_finding, GradleScript,
+    default_reliance_severity, fix_for, fixable_finding, pin_severity, setting_finding,
+    GradleScript,
 };
 use crate::config::ResolvedSettings;
 use crate::findings::{Finding, Severity};
-use crate::fix::SettingsFix;
+use crate::fix::{ConfigEdit, SettingsFix};
 use crate::format::gradle::{ends_with_word, has_word, word_positions};
 use crate::manager::Manager;
 use crate::policy::Preset;
@@ -63,6 +64,74 @@ pub fn check(
         )],
         _ => Vec::new(),
     }
+}
+
+/// uv's defence against dependency confusion is `first-index`, its default.
+///
+/// The `unsafe-*` strategies let a public package with the same name as a
+/// private one win, so they are high under every preset. Leaving the default
+/// unwritten only matters, under `strict`, once there is a second index.
+#[must_use]
+pub fn uv_index_strategy(
+    strategy: Option<&str>,
+    has_extra_indexes: bool,
+    preset: Preset,
+    config_path: &Path,
+    key_prefix: &str,
+) -> Vec<Finding> {
+    let (message, severity) = match strategy {
+        Some(value) if value.starts_with("unsafe-") => (
+            format!("uv index-strategy must be \"first-index\", not \"{value}\""),
+            Severity::High,
+        ),
+        None if has_extra_indexes && preset == Preset::Strict => (
+            "extra indexes should set index-strategy = \"first-index\"".to_string(),
+            default_reliance_severity(preset),
+        ),
+        _ => return Vec::new(),
+    };
+    vec![fixable_finding(
+        "registry.unpinned",
+        message,
+        severity,
+        config_path,
+        Manager::Uv,
+        fix_for(
+            Manager::Uv,
+            config_path,
+            vec![ConfigEdit::set(
+                format!("{key_prefix}index-strategy"),
+                "first-index",
+            )],
+        ),
+    )]
+}
+
+fn is_cocoapods_trunk(source: &str) -> bool {
+    let source = source.to_ascii_lowercase();
+    source.contains("cdn.cocoapods.org") || source.contains("github.com/cocoapods/specs")
+}
+
+/// `CocoaPods` trunk stopped taking new versions on 2 December 2026. Builds
+/// keep working, so this is only ever advice, but a pod resolved from trunk
+/// will not get a security fix there.
+#[must_use]
+pub fn cocoapods_trunk(
+    sources: &[String],
+    has_registry_pods: bool,
+    podfile_path: &Path,
+) -> Vec<Finding> {
+    let uses_trunk = sources.is_empty() || sources.iter().any(|s| is_cocoapods_trunk(s));
+    if !(has_registry_pods && uses_trunk) {
+        return Vec::new();
+    }
+    vec![setting_finding(
+        "registry.deprecated",
+        "CocoaPods trunk is read-only: pods from it get no further updates, security fixes included",
+        Severity::Info,
+        podfile_path,
+        Manager::Cocoapods,
+    )]
 }
 
 /// Gradle's registry pin: central repository declaration in the settings

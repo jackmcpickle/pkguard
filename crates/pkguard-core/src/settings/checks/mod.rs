@@ -219,6 +219,19 @@ pub fn advice_finding(
     }
 }
 
+/// The names in a composer `ignore` setting: a list, or a map whose keys are
+/// the names.
+fn json_names(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+            .collect(),
+        Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn manifest_json(project_root: &Path) -> Option<serde_json::Value> {
     let raw = std::fs::read_to_string(project_root.join("package.json")).ok()?;
     serde_json::from_str(&raw).ok()
@@ -232,8 +245,10 @@ pub fn npm_settings(
     facts: &ProjectFacts,
 ) -> Vec<Finding> {
     let npmrc_path = config_path_for(project_root, manager);
-    let npmrc: BTreeMap<String, String> = std::fs::read_to_string(&npmrc_path)
-        .map_or_else(|_| BTreeMap::new(), |raw| npmrc::parse(&raw));
+    let raw = std::fs::read_to_string(&npmrc_path).unwrap_or_default();
+    let npmrc: BTreeMap<String, String> = npmrc::parse(&raw);
+    let pin = PackageManagerPin::from_manifest(project_root);
+    let npm_pin = pin.as_ref().filter(|p| p.name == "npm");
     let manifest = manifest_json(project_root);
     let preset = settings.preset;
 
@@ -245,15 +260,21 @@ pub fn npm_settings(
         &npmrc_path,
         preset,
     ));
-    findings.extend(source::npm_check(settings, &npmrc, &npmrc_path));
+    findings.extend(source::npm_check(settings, &npmrc, &npmrc_path, npm_pin));
     findings.extend(lockfile::check(
         settings.require_lockfile,
         manager.lockfile_path.as_deref().is_some_and(Path::is_file),
         &lockfile_path_for(project_root, manager),
         Manager::Npm,
     ));
+    findings.extend(integrity::npm_tls(&npmrc, &npmrc_path));
     findings.extend(audit_gate::npm_check(settings, &npmrc, &npmrc_path));
-    findings.extend(min_age::npm_check(settings, &npmrc, &npmrc_path));
+    findings.extend(min_age::npm_check(
+        settings,
+        &npmrc,
+        &npmrc::values(&raw, "min-release-age-exclude"),
+        &npmrc_path,
+    ));
     findings.extend(registry::check(
         npmrc.get("registry").map(String::as_str),
         settings,
@@ -264,7 +285,7 @@ pub fn npm_settings(
     ));
     findings.extend(pm_pin::check(
         settings.require_pm_pin,
-        PackageManagerPin::from_manifest(project_root).as_ref(),
+        pin.as_ref(),
         Manager::Npm,
         preset,
         project_root,
@@ -409,6 +430,14 @@ pub fn pnpm_settings(
         &yaml_value,
         &yaml_path,
         uses_allow_builds,
+    ));
+    findings.extend(integrity::pnpm_tls(&yaml_value, &yaml_path));
+    let audit = yaml::get(&yaml_value, "audit");
+    findings.extend(audit_gate::exceptions(
+        &yaml::string_list(audit.and_then(|a| yaml::get(a, "ignore"))),
+        "audit.ignore",
+        &yaml_path,
+        Manager::Pnpm,
     ));
     findings.extend(lockfile::pnpm_trust_bypass(&yaml_value, &yaml_path));
     findings.extend(lockfile::pnpm_run_verify(
@@ -637,6 +666,14 @@ pub fn yarn_settings(
         Manager::Yarn,
     ));
     findings.extend(audit_gate::yarn_check(&yarnrc, &yarnrc_path));
+    for key in ["npmAuditIgnoreAdvisories", "npmAuditExcludePackages"] {
+        findings.extend(audit_gate::exceptions(
+            &yaml::string_list(yaml::get(&yarnrc, key)),
+            key,
+            &yarnrc_path,
+            Manager::Yarn,
+        ));
+    }
     findings.extend(registry::check(
         registry.as_deref(),
         settings,
@@ -677,7 +714,12 @@ pub fn bun_settings(
         || project_root.join("bun.lockb").is_file();
 
     let mut findings = Vec::new();
-    findings.extend(scripts::bun_check(settings, &bunfig, &bunfig_path));
+    findings.extend(scripts::bun_check(
+        settings,
+        &bunfig,
+        manifest_json(project_root).as_ref(),
+        &bunfig_path,
+    ));
     findings.extend(lockfile::check(
         settings.require_lockfile,
         lockfile_present,
@@ -738,26 +780,28 @@ pub fn uv_settings(
         key_prefix,
         clock,
     ));
-    if settings.preset == crate::policy::Preset::Strict
-        && uv_has_extra_indexes(&cfg)
-        && cfg.get("index-strategy").and_then(toml::Value::as_str) != Some("first-index")
-    {
-        findings.extend(registry::check(
-            None,
-            settings,
-            "extra indexes require index-strategy = \"first-index\"",
-            &config_path,
-            Manager::Uv,
-            Some(fix_for(
-                Manager::Uv,
-                &config_path,
-                vec![ConfigEdit::set(
-                    format!("{key_prefix}index-strategy"),
-                    "first-index",
-                )],
-            )),
-        ));
-    }
+    findings.extend(registry::uv_index_strategy(
+        cfg.get("index-strategy").and_then(toml::Value::as_str),
+        uv_has_extra_indexes(&cfg),
+        settings.preset,
+        &config_path,
+        key_prefix,
+    ));
+    findings.extend(integrity::uv_tls(&cfg, &config_path, key_prefix));
+    let ignored: Vec<String> = cfg
+        .get("audit")
+        .and_then(|audit| audit.get("ignore"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(ToOwned::to_owned))
+        .collect();
+    findings.extend(audit_gate::exceptions(
+        &ignored,
+        "audit.ignore",
+        &config_path,
+        Manager::Uv,
+    ));
     findings.extend(audit_gate::uv_malware(
         &cfg,
         &config_path,
@@ -790,7 +834,6 @@ pub fn cargo_settings(
     settings: &ResolvedSettings,
 ) -> Vec<Finding> {
     let (config_path, cfg) = cargo_config(project_root, manager);
-    let install = cfg.get("install").and_then(toml::Value::as_table);
     let mut findings = Vec::new();
     findings.extend(lockfile::check(
         settings.require_lockfile,
@@ -801,7 +844,7 @@ pub fn cargo_settings(
     let write_path = Manager::Cargo
         .write_target(project_root)
         .map_or(config_path, |(path, _)| path);
-    findings.extend(min_age::cargo_check(settings, install, &write_path));
+    findings.extend(min_age::cargo_check(settings, &cfg, &write_path));
     findings
 }
 
@@ -856,6 +899,18 @@ pub fn composer_settings(
         ));
     }
     findings.extend(audit_gate::composer_policy(&security, &config_path));
+    let policy = manifest.pointer("/config/policy");
+    findings.extend(min_age::composer_checks(settings, policy, &config_path));
+    let advisories = policy.and_then(|p| p.get("advisories"));
+    let mut ignored = json_names(advisories.and_then(|a| a.get("ignore")));
+    ignored.extend(json_names(advisories.and_then(|a| a.get("ignore-id"))));
+    ignored.extend(json_names(manifest.pointer("/config/audit/ignore")));
+    findings.extend(audit_gate::exceptions(
+        &ignored,
+        "policy.advisories",
+        &config_path,
+        Manager::Composer,
+    ));
     findings.extend(source::composer_source_fallback(
         security.source_fallback,
         settings.preset,
@@ -874,7 +929,13 @@ pub fn bundler_settings(
         .map_or_else(|| project_root.join(".bundle/config"), |(path, _)| path);
     let raw = std::fs::read_to_string(&config_path).unwrap_or_default();
     let config = bundle_config::parse(&raw);
-    let cooldown = config.get("BUNDLE_COOLDOWN").and_then(|v| v.parse().ok());
+    // Bundler lets its config override what the Gemfile says per source.
+    let cooldown = match config.get("BUNDLE_COOLDOWN") {
+        Some(days) => days.parse().ok(),
+        None => std::fs::read_to_string(project_root.join("Gemfile"))
+            .ok()
+            .and_then(|gemfile| crate::manifest::gemfile::cooldown_days(&gemfile)),
+    };
     let mut findings = Vec::new();
     findings.extend(lockfile::check(
         settings.require_lockfile,
@@ -1169,6 +1230,7 @@ pub fn swiftpm_settings(
         &lockfile_path,
         Manager::SwiftPm,
     ));
+    findings.extend(integrity::swiftpm_resolver_flags(project_root));
     findings
 }
 
@@ -1235,6 +1297,15 @@ pub fn cocoapods_settings(
             Manager::Cocoapods,
         ));
     }
+    let has_registry_pods = podfile
+        .pods
+        .iter()
+        .any(|pod| pod.git.is_none() && !pod.path && pod.podspec.is_none());
+    findings.extend(registry::cocoapods_trunk(
+        &podfile.sources,
+        has_registry_pods,
+        &podfile_path,
+    ));
     let insecure = plaintext_urls(
         podfile
             .sources

@@ -293,12 +293,13 @@ fn create_temp_sibling(dir: &Dir, relative: &Path) -> Option<PathBuf> {
 
 const TEMP_ATTEMPTS: u8 = 16;
 
+/// `core.fsmonitor` names a program git runs, and a copied repo brings its own
+/// `.git/config`.
+const GIT_STATUS: [&str; 5] = ["git", "-c", "core.fsmonitor=false", "status", "--porcelain"];
+
 async fn dirty_git_root(project: &Project, runner: &dyn CommandRunner) -> Option<PathBuf> {
     let root = project.git_root.as_deref()?;
-    let output = runner
-        .run(&["git".into(), "status".into(), "--porcelain".into()], root)
-        .await
-        .ok()?;
+    let output = runner.run(&GIT_STATUS.map(String::from), root).await.ok()?;
     if output.code == 0 && !output.stdout.trim().is_empty() {
         Some(root.to_path_buf())
     } else {
@@ -525,7 +526,7 @@ mod tests {
 
     fn dirty_runner() -> CannedRunner {
         CannedRunner::new().with(
-            &["git", "status", "--porcelain"],
+            &GIT_STATUS,
             CommandOutput {
                 code: 0,
                 stdout: " M .npmrc\n".into(),
