@@ -74,7 +74,7 @@ passed. `path` defaults to the current directory.
 | --- | --- | --- |
 | `--preset` | `relaxed\|standard\|strict` | Policy preset |
 | `--jobs` | number | Max concurrent audits (defaults to `min(cpus*2, 16)`) |
-| `--format` | `human\|json` | Output format |
+| `--format` | `table\|json` | Output format. Tables by default, one line per finding when piped |
 | `--refresh` | — | Ignore cached advisory results for this run and re-fetch |
 | `--no-cache` | — | Disable the advisory cache entirely (no reads, no writes) |
 | `-q`, `--quiet` | — | Suppress progress output |
@@ -212,6 +212,8 @@ cocoapods has settings checks only. poetry, pip, and pipenv are detected only.
 **How do I use it in CI?**
 Run `pkguard scan . --preset strict --format json`. The JSON output is stable
 and meant for machines. The exit code is non-zero when a check fails.
+`summary` has the counts, and each finding has `blocking` and, when `--fix` can
+repair it, `changes`.
 
 **Who maintains it?**
 Jack McNicol (https://github.com/jackmcpickle). Bugs and questions go to

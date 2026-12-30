@@ -89,17 +89,21 @@ the project root), `Unparseable` (existing file could not be read), or
 `scan` function is the whole entry point.
 _Defined in_: `crates/pkguard-core/src/pipeline.rs`
 
-**Audit event** — what a scan streams: a project discovered, a manager
-finished, a project finished, and finally `Done`. Streaming is deliberate —
-results appear as they are ready, not batched at the end.
+**Audit event** — what a scan sends as it goes: a project discovered, a manager
+finished, a project finished, a config it could not use, and finally `Done`. The
+CLI uses them for progress; the report is printed once, at the end.
 
 **Scan summary** — the run-level tally and the exit code.
 
 **Project report** — one finished project, as the output formats consume it.
 _Defined in_: `crates/pkguard/src/report.rs`
 
-**Reporter** — an output format. Two exist: human (streams a block per project)
-and JSON (accumulates one document). Both read the same project report.
+**Blocking** — a finding that fails the run under its project's preset. The rest
+are **advice**. Decided once, in the project report.
+_Defined in_: `crates/pkguard/src/report.rs`
+
+**Reporter** — an output format. Two exist: table (the default) and JSON. Both
+read the same project report and print one document at the end.
 
 ## Seams
 

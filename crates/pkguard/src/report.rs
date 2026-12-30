@@ -1,91 +1,140 @@
-//! The output seam. One finished project crosses it; two adapters render it.
+//! The output seam. Each finished project crosses it; two formats render it.
 //!
-//! Human output streams a block per project and a summary at the end; JSON
-//! accumulates every project and emits one document. Both read the same
-//! `ProjectReport`, so a new field is wired in one place rather than two.
+//! What a finding means for the run (does it block, what would `--fix` change)
+//! is decided here, once, so the table and the JSON cannot disagree.
 
-use crate::render::{self, RenderOptions, SeverityCounts};
-use pkguard_core::apply::{ApplyResult, Blocked};
+use crate::render::{self, RenderOptions};
+use pkguard_core::apply::{preview_fix, ApplyResult, Blocked, PlannedChange};
 use pkguard_core::findings::Finding;
+use pkguard_core::maven::redact_url;
 use pkguard_core::pipeline::{ManagerOutcome, ScanSummary};
-use pkguard_core::policy::Preset;
+use pkguard_core::policy::{fails_gate, Preset};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+/// A finding with what it means for this run.
+pub struct ReportedFinding {
+    pub finding: Finding,
+    /// It fails the run under the project's preset.
+    pub blocking: bool,
+    /// What `--fix` would change. Empty when it cannot repair this.
+    pub changes: Vec<PlannedChange>,
+}
 
 /// One project's finished audit, exactly as both formats consume it.
 pub struct ProjectReport {
     pub root: PathBuf,
-    pub findings: Vec<Finding>,
+    pub findings: Vec<ReportedFinding>,
     /// Every detected manager and the fate of its advisory audit, in discovery
-    /// order. Drives the per-manager tables and their empty states.
+    /// order.
     pub managers: Vec<ManagerOutcome>,
     pub incomplete: bool,
     pub preset: Preset,
     pub config_sources: Vec<PathBuf>,
+    /// The outcome of `--fix`; `None` when it was not asked for.
     pub applied: Option<ApplyResult>,
+    /// `applied` is a preview: nothing was written.
+    pub dry_run: bool,
 }
 
-/// Renders finished projects in one output format.
-///
-/// `project` returns text to emit now for formats that stream, or `None` for
-/// formats that can only be written once the run is complete.
+impl ProjectReport {
+    pub fn new(
+        root: PathBuf,
+        findings: Vec<Finding>,
+        managers: Vec<ManagerOutcome>,
+        incomplete: bool,
+        preset: Preset,
+        config_sources: Vec<PathBuf>,
+    ) -> Self {
+        // `--fix` leaves a project alone while its config cannot be used.
+        let fixable = findings.iter().all(|f| f.code != "config.invalid");
+        let findings = findings
+            .into_iter()
+            .map(|finding| ReportedFinding {
+                blocking: fails_gate(finding.kind, finding.severity, preset.gate()),
+                changes: finding
+                    .fix
+                    .as_ref()
+                    .filter(|_| fixable)
+                    .map_or_else(Vec::new, |fix| preview_fix(&root, fix)),
+                finding,
+            })
+            .collect();
+        Self {
+            root,
+            findings,
+            managers,
+            incomplete,
+            preset,
+            config_sources,
+            applied: None,
+            dry_run: false,
+        }
+    }
+
+    pub fn blocking(&self) -> usize {
+        self.findings.iter().filter(|f| f.blocking).count()
+    }
+}
+
+/// Renders a run in one output format.
 pub trait Reporter {
-    fn project(&mut self, report: &ProjectReport) -> Option<String>;
+    fn project(&mut self, report: ProjectReport);
+    /// The whole document. Called once, after the last project.
     fn finish(&mut self, summary: &ScanSummary) -> String;
 }
 
-/// Streams a block per project, then a one-line summary.
-pub struct HumanReporter {
+/// Tables for the whole run, sorted by what matters rather than by which
+/// project finished first.
+pub struct TableReporter {
     opts: RenderOptions,
-    counts: SeverityCounts,
-    settings_fixed: usize,
+    reports: Vec<ProjectReport>,
 }
 
-impl HumanReporter {
-    pub fn new(color: bool, audits_skipped: bool) -> Self {
+impl TableReporter {
+    pub const fn new(opts: RenderOptions) -> Self {
         Self {
-            opts: RenderOptions {
-                color,
-                audits_skipped,
-            },
-            counts: SeverityCounts::default(),
-            settings_fixed: 0,
+            opts,
+            reports: Vec::new(),
         }
     }
 }
 
-impl Reporter for HumanReporter {
-    fn project(&mut self, report: &ProjectReport) -> Option<String> {
-        for finding in &report.findings {
-            self.counts.add(finding.severity);
-        }
-        if let Some(applied) = &report.applied {
-            self.settings_fixed += applied.changes.len();
-        }
-        Some(render::project_block(report, &self.opts))
+impl Reporter for TableReporter {
+    fn project(&mut self, report: ProjectReport) {
+        self.reports.push(report);
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> String {
-        render::summary_block(summary, &self.counts, self.settings_fixed, &self.opts)
+        self.reports.sort_by(|a, b| a.root.cmp(&b.root));
+        render::document(&self.reports, summary, &self.opts)
     }
 }
 
-/// Accumulates every project and emits one document at the end.
+/// One JSON document: indented for a terminal, compact for a program.
 #[derive(Default)]
 pub struct JsonReporter {
+    pretty: bool,
+    blocking: usize,
+    advice: usize,
     projects: Vec<Value>,
 }
 
 impl JsonReporter {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(pretty: bool) -> Self {
+        Self {
+            pretty,
+            ..Self::default()
+        }
     }
 }
 
 impl Reporter for JsonReporter {
-    fn project(&mut self, report: &ProjectReport) -> Option<String> {
-        self.projects.push(project_json(report));
-        None
+    fn project(&mut self, report: ProjectReport) {
+        let blocking = report.blocking();
+        self.blocking += blocking;
+        self.advice += report.findings.len() - blocking;
+        self.projects.push(project_json(&report));
     }
 
     fn finish(&mut self, summary: &ScanSummary) -> String {
@@ -94,9 +143,18 @@ impl Reporter for JsonReporter {
             "exitCode": summary.exit.code(),
             "incomplete": summary.incomplete,
             "policyFailure": summary.policy_failure,
+            "summary": {
+                "projects": summary.projects,
+                "blocking": std::mem::take(&mut self.blocking),
+                "advice": std::mem::take(&mut self.advice),
+            },
             "projects": std::mem::take(&mut self.projects),
         });
-        format!("{}\n", serde_json::to_string_pretty(&doc).unwrap())
+        if self.pretty {
+            format!("{doc:#}\n")
+        } else {
+            format!("{doc}\n")
+        }
     }
 }
 
@@ -109,16 +167,41 @@ fn project_json(report: &ProjectReport) -> Value {
         "incomplete": report.incomplete,
         "preset": report.preset,
         "configSources": report.config_sources,
-        "findings": report.findings,
+        "findings": report.findings.iter().map(finding_json).collect::<Vec<_>>(),
     });
     if let Some(applied) = &report.applied {
-        project["applied"] = applied_json(applied);
+        project["applied"] = applied_json(applied, report.dry_run);
     }
     project
 }
 
-fn applied_json(applied: &ApplyResult) -> Value {
+fn finding_json(reported: &ReportedFinding) -> Value {
+    let mut value = json!(reported.finding);
+    // `--fix` can copy a registry the project already uses, password and all.
+    if let Some(edits) = value
+        .pointer_mut("/fix/edits")
+        .and_then(Value::as_array_mut)
+    {
+        for text in edits.iter_mut().filter_map(|edit| edit.get_mut("value")) {
+            if let Some(url) = text.as_str().map(redact_url) {
+                *text = url.into();
+            }
+        }
+    }
+    value["blocking"] = json!(reported.blocking);
+    if !reported.changes.is_empty() {
+        value["changes"] = reported
+            .changes
+            .iter()
+            .map(|c| json!({"setting": c.setting, "current": c.current, "next": c.next}))
+            .collect();
+    }
+    value
+}
+
+fn applied_json(applied: &ApplyResult, dry_run: bool) -> Value {
     json!({
+        "dryRun": dry_run,
         "written": applied.written,
         "changes": applied.changes.iter().map(|change| {
             json!({
@@ -142,12 +225,11 @@ fn applied_json(applied: &ApplyResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pkguard_core::apply::PlannedChange;
-    use pkguard_core::findings::{Finding, FindingKind, Severity};
+    use pkguard_core::findings::{FindingKind, Severity};
+    use pkguard_core::fix::{ConfigEdit, ConfigFormat, SettingsFix};
     use pkguard_core::manager::Manager;
     use pkguard_core::pipeline::AuditStatus;
     use pkguard_core::policy::ExitCode;
-    use std::path::Path;
 
     fn finding(code: &str, severity: Severity) -> Finding {
         Finding {
@@ -168,16 +250,18 @@ mod tests {
 
     fn report(applied: Option<ApplyResult>) -> ProjectReport {
         ProjectReport {
-            root: PathBuf::from("/scan/app"),
-            findings: vec![finding("scripts.enabled", Severity::High)],
-            managers: vec![ManagerOutcome {
-                manager: Manager::Npm,
-                audit: AuditStatus::Audited,
-            }],
-            incomplete: false,
-            preset: Preset::Standard,
-            config_sources: vec![],
             applied,
+            ..ProjectReport::new(
+                PathBuf::from("/scan/app"),
+                vec![finding("scripts.enabled", Severity::High)],
+                vec![ManagerOutcome {
+                    manager: Manager::Npm,
+                    audit: AuditStatus::Audited,
+                }],
+                false,
+                Preset::Standard,
+                vec![],
+            )
         }
     }
 
@@ -206,9 +290,9 @@ mod tests {
 
     #[test]
     fn json_accumulates_projects_and_emits_one_document() {
-        let mut reporter = JsonReporter::new();
-        assert!(reporter.project(&report(None)).is_none());
-        assert!(reporter.project(&report(None)).is_none());
+        let mut reporter = JsonReporter::new(false);
+        reporter.project(report(None));
+        reporter.project(report(None));
         let doc = parse(&reporter.finish(&summary()));
         assert_eq!(doc["schemaVersion"], 2);
         assert_eq!(doc["exitCode"], 1);
@@ -219,8 +303,8 @@ mod tests {
 
     #[test]
     fn a_project_without_a_fix_run_has_no_applied_block() {
-        let mut reporter = JsonReporter::new();
-        reporter.project(&report(None));
+        let mut reporter = JsonReporter::new(false);
+        reporter.project(report(None));
         let doc = parse(&reporter.finish(&summary()));
         assert!(doc["projects"][0].get("applied").is_none());
     }
@@ -233,8 +317,8 @@ mod tests {
             changes: vec![change()],
             blocked: None,
         };
-        let mut reporter = JsonReporter::new();
-        reporter.project(&report(Some(applied)));
+        let mut reporter = JsonReporter::new(false);
+        reporter.project(report(Some(applied)));
         let doc = parse(&reporter.finish(&summary()));
         let applied = &doc["projects"][0]["applied"];
         assert_eq!(applied["written"][0], "/scan/app/.npmrc");
@@ -261,8 +345,8 @@ mod tests {
                 changes: vec![],
                 blocked,
             };
-            let mut reporter = JsonReporter::new();
-            reporter.project(&report(Some(applied)));
+            let mut reporter = JsonReporter::new(false);
+            reporter.project(report(Some(applied)));
             let doc = parse(&reporter.finish(&summary()));
             assert_eq!(doc["projects"][0]["applied"]["blocked"], expected);
         }
@@ -270,47 +354,87 @@ mod tests {
 
     #[test]
     fn the_document_is_reset_between_runs() {
-        let mut reporter = JsonReporter::new();
-        reporter.project(&report(None));
+        let mut reporter = JsonReporter::new(false);
+        reporter.project(report(None));
         reporter.finish(&summary());
         let doc = parse(&reporter.finish(&summary()));
         assert_eq!(doc["projects"].as_array().unwrap().len(), 0);
     }
 
     #[test]
-    fn human_streams_a_block_per_project() {
-        let mut reporter = HumanReporter::new(false, false);
-        let block = reporter.project(&report(None)).unwrap();
-        assert!(block.starts_with("app  1 finding\n"), "{block}");
+    fn json_says_which_findings_block_and_what_fix_would_change() {
+        let mut repairable = finding("audit.disabled", Severity::High);
+        repairable.fixable = true;
+        repairable.fix = Some(SettingsFix::new(
+            "/scan/app/.npmrc",
+            ConfigFormat::Npmrc,
+            vec![ConfigEdit::set("audit", true)],
+        ));
+        let mut reporter = JsonReporter::new(false);
+        reporter.project(ProjectReport::new(
+            PathBuf::from("/scan/app"),
+            vec![repairable, finding("registry.unpinned", Severity::Info)],
+            vec![],
+            false,
+            Preset::Standard,
+            vec![],
+        ));
+        let doc = parse(&reporter.finish(&summary()));
+        assert_eq!(
+            doc["summary"],
+            json!({"projects": 1, "blocking": 1, "advice": 1})
+        );
+        let findings = &doc["projects"][0]["findings"];
+        assert_eq!(findings[0]["blocking"], true);
+        assert_eq!(
+            findings[0]["changes"],
+            json!([{"setting": "audit", "current": "(unset)", "next": "true"}])
+        );
+        assert_eq!(findings[1]["blocking"], false);
+        assert!(findings[1].get("changes").is_none());
     }
 
     #[test]
-    fn human_counts_severities_and_fixes_across_projects() {
-        let applied = ApplyResult {
-            written: vec![PathBuf::from("/scan/app/.npmrc")],
-            skipped: vec![],
-            changes: vec![change()],
-            blocked: None,
+    fn what_blocks_follows_the_preset() {
+        let blocking = |preset| {
+            ProjectReport::new(
+                PathBuf::from("/scan/app"),
+                vec![finding("a.b", Severity::Moderate)],
+                vec![],
+                false,
+                preset,
+                vec![],
+            )
+            .blocking()
         };
-        let mut reporter = HumanReporter::new(false, false);
-        reporter.project(&report(Some(applied)));
-        reporter.project(&report(None));
-        let line = reporter.finish(&summary());
-        assert!(line.contains("2 high"), "{line}");
-        assert!(line.contains("1 setting fixed"), "{line}");
-        assert!(line.contains("exit 1"), "{line}");
+        assert_eq!(blocking(Preset::Standard), 0);
+        assert_eq!(blocking(Preset::Strict), 1);
     }
 
     #[test]
-    fn the_root_is_only_named_once_per_project() {
-        let mut reporter = HumanReporter::new(false, false);
-        let block = reporter
-            .project(&ProjectReport {
-                findings: vec![],
+    fn json_is_one_line_unless_it_is_for_reading() {
+        for (pretty, one_line) in [(false, true), (true, false)] {
+            let mut reporter = JsonReporter::new(pretty);
+            reporter.project(report(None));
+            let text = reporter.finish(&summary());
+            assert_eq!(text.lines().count() == 1, one_line);
+            assert_eq!(parse(&text)["schemaVersion"], 2);
+        }
+    }
+
+    #[test]
+    fn the_table_lists_projects_by_path_whatever_finished_first() {
+        let mut reporter = TableReporter::new(RenderOptions {
+            scan_root: PathBuf::from("/scan"),
+            ..RenderOptions::default()
+        });
+        for name in ["zeta", "alpha"] {
+            reporter.project(ProjectReport {
+                root: PathBuf::from("/scan").join(name),
                 ..report(None)
-            })
-            .unwrap();
-        assert_eq!(block, "ok app  preset standard\n");
-        let _ = Path::new("/scan/app");
+            });
+        }
+        let text = reporter.finish(&summary());
+        assert!(text.find("alpha").unwrap() < text.find("zeta").unwrap());
     }
 }

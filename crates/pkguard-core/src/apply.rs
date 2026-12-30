@@ -5,8 +5,9 @@ use crate::child_env::CommandEnv;
 use crate::discover::{lexical_absolute, normalize, Project};
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
-use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue};
+use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue, SettingsFix};
 use crate::format::{self, EditError};
+use crate::maven::redact_url;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::collections::BTreeMap;
@@ -120,6 +121,22 @@ pub fn plan_fixes(project: &Project, findings: &[Finding]) -> FixPlan {
         changes,
         skipped,
     }
+}
+
+/// What `fix` would change, against the file as it is now.
+///
+/// For showing a fix next to its finding; nothing is written. Empty when
+/// `plan_fixes` would skip the file, so a repair is not promised that `--fix`
+/// then refuses.
+#[must_use]
+pub fn preview_fix(project_root: &Path, fix: &SettingsFix) -> Vec<PlannedChange> {
+    let raw = std::fs::read_to_string(&fix.file).unwrap_or_default();
+    if is_forbidden_write(&fix.file, project_root)
+        || format::edit(fix.format, &raw, &fix.edits).is_err()
+    {
+        return Vec::new();
+    }
+    changes_for(project_root, &fix.file, fix.format, &raw, &fix.edits)
 }
 
 /// Whether to carry the plan out or only report it.
@@ -463,8 +480,9 @@ fn changes_for(
                 project_root: project_root.to_path_buf(),
                 file: file.to_path_buf(),
                 setting: edit.key().to_string(),
-                current,
-                next,
+                // For people and logs, never for the file itself.
+                current: redact_url(&current),
+                next: redact_url(&next),
             })
         })
         .collect()

@@ -48,6 +48,9 @@ tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.18"
+# Both already come with indicatif: terminal size, and display width of text.
+console = { version = "0.16", default-features = false }
+unicode-width = "0.2"
 anstream = "1"
 anstyle = "1"
 owo-colors = "4"

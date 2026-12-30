@@ -50,8 +50,8 @@ pub fn npm_check(
     findings.push(fixable_finding(
         "min-age.disabled",
         format!(
-            "min-release-age must be at least {} days",
-            settings.min_release_age_days
+            "min-release-age must be at least {}",
+            days_duration(settings.min_release_age_days)
         ),
         Severity::High,
         npmrc_path,
@@ -385,8 +385,8 @@ pub fn uv_checks(
         findings.push(fixable_finding(
             "min-age.disabled",
             format!(
-                "exclude-newer must meet {} days",
-                settings.min_release_age_days
+                "exclude-newer must be at least {}",
+                days_duration(settings.min_release_age_days)
             ),
             Severity::High,
             config_path,
@@ -600,8 +600,8 @@ pub fn bundler_check(
         vec![fixable_finding(
             "min-age.disabled",
             format!(
-                "BUNDLE_COOLDOWN must be at least {} days",
-                settings.min_release_age_days
+                "BUNDLE_COOLDOWN must be at least {}",
+                days_duration(settings.min_release_age_days)
             ),
             Severity::High,
             config_path,

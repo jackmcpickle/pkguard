@@ -113,7 +113,10 @@ fn a_compliant_gradle_build_with_a_clean_audit_exits_zero() {
     let bin = fake_osv(tmp.path(), OSV_CLEAN, 0);
     let stdout = stdout_of(&scan_cmd(tmp.path(), &bin).assert().code(0));
     // subprojects are part of the root build, not projects of their own
-    assert!(stdout.contains("1 project · no findings"), "{stdout}");
+    assert!(
+        stdout.contains("PASS  1 project, 0 blocking, 0 advice"),
+        "{stdout}"
+    );
     let json = stdout_of(
         &scan_cmd(tmp.path(), &bin)
             .args(["--format", "json"])

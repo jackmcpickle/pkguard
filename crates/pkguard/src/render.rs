@@ -1,18 +1,31 @@
-use crate::report::ProjectReport;
+//! The table format: which tables a run prints and what goes in them.
+
+use crate::report::{ProjectReport, ReportedFinding};
+use crate::table::{render, Cell};
 use owo_colors::{OwoColorize, Style};
-use pkguard_core::findings::{Finding, Severity};
-use pkguard_core::manager::Manager;
+use pkguard_core::apply::PlannedChange;
+use pkguard_core::findings::Severity;
 use pkguard_core::pipeline::{AuditStatus, ScanSummary};
-use pkguard_core::policy::Preset;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Run-scoped output settings. Per-project data is an argument, not a field —
+/// Below this, a finding's fields are stacked into fewer columns.
+const WIDE: usize = 110;
+
+/// Below this, the projects table folds its counts into the result.
+const PROJECTS_WIDE: usize = 80;
+
+/// Run-scoped output settings. Per-project data is an argument, not a field:
 /// these values are true for the whole run.
 #[derive(Default)]
 pub struct RenderOptions {
     pub color: bool,
-    pub audits_skipped: bool,
+    /// Terminal width; `None` when the output is not a terminal.
+    pub width: Option<usize>,
+    /// `--fix` was passed, so suggesting it would be no help.
+    pub fixing: bool,
+    /// What was scanned. Projects are named relative to it.
+    pub scan_root: PathBuf,
 }
 
 /// `text` with everything a terminal would act on spelled out.
@@ -58,943 +71,670 @@ const fn severity_style(severity: Severity) -> Style {
     }
 }
 
-fn display_name(root: &Path) -> String {
-    printable(&root.file_name().map_or_else(
-        || root.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
+/// Everything the run found, in the order it is read on a terminal: the
+/// overview first and what needs doing last, next to the prompt.
+pub fn document(reports: &[ProjectReport], summary: &ScanSummary, opts: &RenderOptions) -> String {
+    let mut out = String::new();
+    if reports.is_empty() {
+        out.push_str("No projects were scanned.\n");
+    } else {
+        section(&mut out, "Projects", reports.len(), opts);
+        out.push_str(&projects_table(reports, opts));
+    }
+    for (title, blocking) in [("Advice", false), ("Blocking", true)] {
+        let mut rows: Vec<(&ProjectReport, &ReportedFinding)> = reports
+            .iter()
+            .flat_map(|report| report.findings.iter().map(move |f| (report, f)))
+            .filter(|(_, finding)| finding.blocking == blocking)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by(|(_, a), (_, b)| {
+            (b.finding.severity.cmp(&a.finding.severity))
+                .then_with(|| a.finding.code.cmp(&b.finding.code))
+        });
+        section(&mut out, title, rows.len(), opts);
+        out.push_str(&findings_table(&rows, reports.len() > 1, opts));
+    }
+    changes(&mut out, reports, opts);
+    out.push_str(&summary_lines(reports, summary, opts));
+    out
+}
+
+fn section(out: &mut String, title: &str, count: usize, opts: &RenderOptions) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        paint(&format!("{title} ({count})"), Style::new().bold(), opts)
+    );
+}
+
+/// The project's path below the scan root, or the directory's own name when it
+/// is the scan root. Two projects can share a directory name, never a path.
+fn project_name(root: &Path, opts: &RenderOptions) -> String {
+    let below = root.strip_prefix(&opts.scan_root).unwrap_or(root);
+    if !below.as_os_str().is_empty() && below != Path::new(".") {
+        return printable(&below.to_string_lossy());
+    }
+    let absolute = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    printable(&absolute.file_name().map_or_else(
+        || root.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
     ))
 }
 
-fn package_cell(finding: &Finding) -> String {
-    let Some(package) = &finding.package else {
-        return "-".to_string();
-    };
-    let mut cell = package.clone();
-    if let Some(version) = &finding.current_version {
-        cell.push('@');
-        cell.push_str(version);
-    }
-    if let Some(fix) = &finding.fix_version {
-        cell.push_str(" -> ");
-        cell.push_str(fix);
-    }
-    cell
+/// `path` below the project, `None` when it is the project itself.
+fn below_project(path: &Path, root: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    (!relative.as_os_str().is_empty()).then(|| printable(&relative.to_string_lossy()))
 }
 
-fn preset_label(preset: Preset, config_sources: &[PathBuf], opts: &RenderOptions) -> String {
-    let mut line = format!("preset {}", preset.as_str());
-    if !config_sources.is_empty() {
-        let names: Vec<String> = config_sources
-            .iter()
-            .map(|p| display_name(p.as_path()))
-            .collect();
-        line.push_str(" · config ");
-        line.push_str(&names.join(", "));
-    }
-    if opts.audits_skipped {
-        line.push_str(" · audits skipped");
-    }
-    line
-}
-
-fn config_line(preset: Preset, config_sources: &[PathBuf], opts: &RenderOptions) -> String {
-    format!(
-        "  {}\n",
-        paint(
-            &preset_label(preset, config_sources, opts),
-            Style::new().dimmed(),
-            opts
-        )
-    )
-}
-
-/// One project's result block: header, dim config provenance, and a
-/// severity-sorted findings table with stable column alignment.
-pub fn project_block(report: &ProjectReport, opts: &RenderOptions) -> String {
-    let root = report.root.as_path();
-    let findings = report.findings.as_slice();
-    let incomplete = report.incomplete;
-    let preset = report.preset;
-    let config_sources = report.config_sources.as_slice();
-    let name = display_name(root);
-    if findings.is_empty() && !incomplete {
-        let mut out = format!(
-            "{} {}  {}\n",
-            paint("ok", Style::new().green(), opts),
-            paint(&name, Style::new().bold(), opts),
-            paint(
-                &preset_label(preset, &[], opts),
-                Style::new().dimmed(),
-                opts
-            ),
-        );
-        write_fixed_lines(&mut out, root, report, opts);
-        return out;
-    }
-
-    let mut out = String::new();
-    if incomplete {
-        out.push_str(&paint("incomplete", Style::new().red().bold(), opts));
-        out.push(' ');
-    }
-    out.push_str(&paint(&name, Style::new().bold(), opts));
-    let _ = writeln!(
-        out,
-        "  {} finding{}",
-        findings.len(),
-        if findings.len() == 1 { "" } else { "s" }
-    );
-    out.push_str(&config_line(preset, config_sources, opts));
-
-    for bucket in buckets(report) {
-        write_bucket(&mut out, &bucket, opts);
-    }
-    write_fixed_lines(&mut out, root, report, opts);
-    out
-}
-
-/// One manager's slice of a project: its settings table and its advisory
-/// table. Cross-manager findings (`pm.multiple-node` and friends) carry no
-/// manager, so they get a bucket of their own at the top.
-struct Bucket<'a> {
-    label: &'a str,
-    settings: Vec<&'a Finding>,
-    advisories: Vec<&'a Finding>,
-    /// `None` for the cross-manager bucket, which is never audited.
-    audit: Option<AuditStatus>,
-}
-
-impl Bucket<'_> {
-    const fn is_empty(&self) -> bool {
-        self.settings.is_empty() && self.advisories.is_empty()
-    }
-}
-
-/// Buckets in discovery order. A manager that somehow produced findings without
-/// being in `report.managers` still gets a bucket appended, so no finding can
-/// fall out of the report.
-fn buckets(report: &ProjectReport) -> Vec<Bucket<'_>> {
-    let mut named: Vec<Manager> = report.managers.iter().map(|m| m.manager).collect();
-    for finding in &report.findings {
-        if let Some(manager) = finding.manager {
-            if !named.contains(&manager) {
-                named.push(manager);
+fn projects_table(reports: &[ProjectReport], opts: &RenderOptions) -> String {
+    let narrow = opts.width.is_some_and(|width| width < PROJECTS_WIDE);
+    let rows: Vec<Vec<Cell>> = reports
+        .iter()
+        .map(|report| {
+            let blocking = report.blocking();
+            let advice = report.findings.len() - blocking;
+            let (result, style) = match (blocking > 0, report.incomplete) {
+                (true, true) => ("fail, incomplete", Style::new().red().bold()),
+                (true, false) => ("fail", Style::new().red().bold()),
+                (false, true) => ("incomplete", Style::new().yellow().bold()),
+                (false, false) => ("pass", Style::new().green()),
+            };
+            let project = project_name(&report.root, opts).into();
+            let audits = audits(report).into();
+            if narrow {
+                let result = format!(
+                    "{result}\n{blocking} blocking\n{advice} advice\n{}",
+                    policy(report)
+                );
+                return vec![project, Cell::styled(result, style), audits];
             }
-        }
-    }
-
-    let cross = bucket_of(report, "project", None, None);
-    let mut out: Vec<Bucket<'_>> = if cross.is_empty() {
-        Vec::new()
+            vec![
+                project,
+                Cell::styled(result, style),
+                audits,
+                blocking.to_string().into(),
+                advice.to_string().into(),
+                policy(report).into(),
+            ]
+        })
+        .collect();
+    let headers: &[&str] = if narrow {
+        &["PROJECT", "RESULT", "AUDIT"]
     } else {
-        vec![cross]
+        &["PROJECT", "RESULT", "AUDIT", "BLOCKING", "ADVICE", "POLICY"]
     };
-    out.extend(named.into_iter().map(|manager| {
-        let audit = report
-            .managers
+    render(headers, &rows, opts.width, opts.color)
+}
+
+/// Each manager with what became of its audit, one per line.
+fn audits(report: &ProjectReport) -> String {
+    let lines: Vec<String> = report
+        .managers
+        .iter()
+        .map(|m| {
+            let status = match m.audit {
+                AuditStatus::Audited => "done",
+                AuditStatus::Skipped => "skipped",
+                AuditStatus::Incomplete => "failed",
+            };
+            format!("{}: {status}", m.manager.name())
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// The preset, and the config files that shaped it.
+fn policy(report: &ProjectReport) -> String {
+    let mut lines = vec![report.preset.as_str().to_string()];
+    lines.extend(
+        report
+            .config_sources
             .iter()
-            .find(|m| m.manager == manager)
-            .map_or(AuditStatus::Skipped, |m| m.audit);
-        bucket_of(report, manager.name(), Some(manager), Some(audit))
-    }));
-    out
-}
-
-fn bucket_of<'a>(
-    report: &'a ProjectReport,
-    label: &'a str,
-    manager: Option<Manager>,
-    audit: Option<AuditStatus>,
-) -> Bucket<'a> {
-    let mine = report.findings.iter().filter(|f| f.manager == manager);
-    let (mut advisories, mut settings): (Vec<&Finding>, Vec<&Finding>) =
-        mine.partition(|f| f.kind.is_advisory());
-    sort_findings(&mut settings);
-    sort_findings(&mut advisories);
-    Bucket {
-        label,
-        settings,
-        advisories,
-        audit,
-    }
-}
-
-fn sort_findings(rows: &mut [&Finding]) {
-    rows.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.code.cmp(&b.code)));
-}
-
-fn write_bucket(out: &mut String, bucket: &Bucket<'_>, opts: &RenderOptions) {
-    // The cross-manager bucket has no advisories to speak of; printing an empty
-    // advisory table under it would invite the reader to look for one.
-    let Some(audit) = bucket.audit else {
-        write_table(
-            out,
-            bucket.label,
-            "settings",
-            &bucket.settings,
-            SETTINGS_COLUMNS,
-            "none",
-            opts,
-        );
-        return;
-    };
-    write_table(
-        out,
-        bucket.label,
-        "settings",
-        &bucket.settings,
-        SETTINGS_COLUMNS,
-        "none",
-        opts,
+            .filter_map(|path| path.file_name())
+            .map(|name| printable(&name.to_string_lossy())),
     );
-    write_table(
-        out,
-        bucket.label,
-        "advisories",
-        &bucket.advisories,
-        ADVISORY_COLUMNS,
-        audit.empty_label(),
-        opts,
-    );
+    lines.join("\n")
 }
 
-/// Settings findings always target the config file named in the group header,
-/// so they have no package column to fill.
-const SETTINGS_COLUMNS: &[Column] = &[Column::Severity, Column::Code, Column::Detail];
-const ADVISORY_COLUMNS: &[Column] = &[
-    Column::Severity,
-    Column::Code,
-    Column::Package,
-    Column::Detail,
-];
-
-#[derive(Clone, Copy)]
-enum Column {
-    Severity,
-    Code,
-    Package,
-    Detail,
-}
-
-impl Column {
-    const fn heading(self) -> &'static str {
-        match self {
-            Self::Severity => "SEVERITY",
-            Self::Code => "CODE",
-            Self::Package => "PACKAGE",
-            Self::Detail => "DETAIL",
-        }
-    }
-
-    fn cell(self, finding: &Finding) -> String {
-        match self {
-            Self::Severity => finding.severity.as_str().to_string(),
-            Self::Code => printable(&finding.code),
-            Self::Package => printable(&package_cell(finding)),
-            Self::Detail => printable(&finding.message),
-        }
-    }
-}
-
-/// A titled table with a header row, its own column widths, and an explicit
-/// empty state. Widths are per-table so a column of long GHSA ids cannot
-/// stretch the settings table sitting above it.
-fn write_table(
-    out: &mut String,
-    label: &str,
-    kind: &str,
-    findings: &[&Finding],
-    columns: &[Column],
-    empty_label: &str,
-    opts: &RenderOptions,
-) {
-    let title = format!("{label} · {kind} ({})", findings.len());
-    let _ = writeln!(out, "\n  {}", paint(&title, Style::new().bold(), opts));
-    if findings.is_empty() {
-        let _ = writeln!(out, "  {}", paint(empty_label, Style::new().dimmed(), opts));
-        return;
-    }
-
-    let rows: Vec<Vec<String>> = findings
-        .iter()
-        .map(|f| columns.iter().map(|c| c.cell(f)).collect())
-        .collect();
-    // The last column is never padded, so it is left out of the width scan.
-    let widths: Vec<usize> = (0..columns.len().saturating_sub(1))
-        .map(|i| {
-            rows.iter()
-                .map(|row| row[i].len())
-                .chain(std::iter::once(columns[i].heading().len()))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-
-    let headings: Vec<String> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, column)| pad(column.heading(), widths.get(i).copied()))
-        .collect();
-    let _ = writeln!(
-        out,
-        "  {}",
-        paint(headings.join("  ").trim_end(), Style::new().dimmed(), opts)
-    );
-
-    for (row, finding) in rows.iter().zip(findings.iter()) {
-        let mut line = String::new();
-        for (i, cell) in row.iter().enumerate() {
-            if i > 0 {
-                line.push_str("  ");
-            }
-            let padded = pad(cell, widths.get(i).copied());
-            if i == 0 {
-                line.push_str(&paint(&padded, severity_style(finding.severity), opts));
-            } else {
-                line.push_str(&padded);
-            }
-        }
-        let _ = writeln!(out, "  {line}");
-        write_detail_line(out, finding, &widths, opts);
-    }
-}
-
-fn pad(cell: &str, width: Option<usize>) -> String {
-    width.map_or_else(|| cell.to_string(), |w| format!("{cell:<w$}"))
-}
-
-/// The raw upstream detail, indented to line up under the final column so it
-/// reads as a continuation of the row rather than a row of its own.
-fn write_detail_line(out: &mut String, finding: &Finding, widths: &[usize], opts: &RenderOptions) {
-    let Some(detail) = &finding.detail else {
-        return;
-    };
-    // Two leading spaces, then each padded column plus its two-space gap.
-    let indent = 2 + widths.iter().map(|w| w + 2).sum::<usize>();
-    let _ = writeln!(
-        out,
-        "{:indent$}{}",
-        "",
-        paint(&printable(detail), Style::new().dimmed(), opts)
-    );
-}
-
-fn write_fixed_lines(out: &mut String, root: &Path, report: &ProjectReport, opts: &RenderOptions) {
-    let Some(applied) = &report.applied else {
-        return;
-    };
-    for (file, reason) in &applied.skipped {
-        let path = file.strip_prefix(root).unwrap_or(file.as_path());
-        let line = format!("skipped  {}: {}", path.display(), reason.as_str());
-        let line = printable(&line);
-        let _ = writeln!(out, "  {}", paint(&line, Style::new().yellow(), opts));
-    }
-    for change in &applied.changes {
-        let file = change
-            .file
-            .strip_prefix(&change.project_root)
-            .or_else(|_| change.file.strip_prefix(root))
-            .unwrap_or(change.file.as_path());
-        let line = format!(
-            "fixed  {}: {} {} -> {}",
-            file.display(),
-            change.setting,
-            change.current,
-            change.next
-        );
-        let line = printable(&line);
-        let _ = writeln!(out, "  {}", paint(&line, Style::new().dimmed(), opts));
-    }
-}
-
-#[derive(Default)]
-pub struct SeverityCounts {
-    critical: usize,
-    high: usize,
-    moderate: usize,
-    low: usize,
-    info: usize,
-}
-
-impl SeverityCounts {
-    pub const fn add(&mut self, severity: Severity) {
-        match severity {
-            Severity::Critical => self.critical += 1,
-            Severity::High => self.high += 1,
-            Severity::Moderate => self.moderate += 1,
-            Severity::Low => self.low += 1,
-            Severity::Info => self.info += 1,
-        }
-    }
-
-    fn parts(&self, opts: &RenderOptions) -> Vec<String> {
-        [
-            (self.critical, Severity::Critical),
-            (self.high, Severity::High),
-            (self.moderate, Severity::Moderate),
-            (self.low, Severity::Low),
-            (self.info, Severity::Info),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, severity)| {
-            paint(
-                &format!("{count} {}", severity.as_str()),
-                severity_style(severity),
-                opts,
-            )
-        })
-        .collect()
-    }
-}
-
-pub fn summary_block(
-    summary: &ScanSummary,
-    counts: &SeverityCounts,
-    settings_fixed: usize,
+fn findings_table(
+    rows: &[(&ProjectReport, &ReportedFinding)],
+    name_projects: bool,
     opts: &RenderOptions,
 ) -> String {
-    let findings_part = {
-        let parts = counts.parts(opts);
-        if parts.is_empty() {
-            paint("no findings", Style::new().green(), opts)
-        } else {
-            parts.join(", ")
-        }
-    };
-    let policy = if summary.policy_failure {
-        paint("policy failed", Style::new().red().bold(), opts)
+    let narrow = opts.width.is_some_and(|width| width < WIDE);
+    let mut headers = if narrow {
+        vec!["SEVERITY", "FINDING", "DETAILS"]
     } else {
-        paint("policy passed", Style::new().green(), opts)
+        vec!["SEVERITY", "CODE", "WHERE", "PROBLEM", "FIX"]
     };
-    let mut line = format!(
-        "\n{} project{} · {} · {}",
-        summary.projects,
-        if summary.projects == 1 { "" } else { "s" },
-        findings_part,
-        policy,
-    );
-    if summary.incomplete {
-        line.push_str(" · ");
-        line.push_str(&paint("audit incomplete", Style::new().red(), opts));
+    if name_projects {
+        headers.insert(1, "PROJECT");
     }
-    if settings_fixed > 0 {
-        line.push_str(" · ");
-        line.push_str(&paint(
-            &format!(
-                "{settings_fixed} setting{} fixed",
-                if settings_fixed == 1 { "" } else { "s" }
-            ),
-            Style::new().dimmed(),
-            opts,
+    let cells: Vec<Vec<Cell>> = rows
+        .iter()
+        .map(|(report, reported)| {
+            let finding = &reported.finding;
+            let mut problem = printable(&finding.message);
+            if let Some(detail) = &finding.detail {
+                problem.push('\n');
+                problem.push_str(&printable(detail));
+            }
+            let severity =
+                Cell::styled(finding.severity.as_str(), severity_style(finding.severity));
+            let code = printable(&finding.code);
+            let place = location(report, reported);
+            let fix = fix(reported);
+            let mut row: Vec<Cell> = if narrow {
+                vec![
+                    severity,
+                    format!("{code}\n{place}").into(),
+                    format!("{problem}\nFix: {fix}").into(),
+                ]
+            } else {
+                vec![
+                    severity,
+                    code.into(),
+                    place.into(),
+                    problem.into(),
+                    fix.into(),
+                ]
+            };
+            if name_projects {
+                row.insert(1, project_name(&report.root, opts).into());
+            }
+            row
+        })
+        .collect();
+    render(&headers, &cells, opts.width, opts.color)
+}
+
+/// The package and its manager for an advisory, the file for a setting.
+fn location(report: &ProjectReport, reported: &ReportedFinding) -> String {
+    let finding = &reported.finding;
+    let Some(package) = &finding.package else {
+        return below_project(Path::new(&finding.path), &report.root)
+            .unwrap_or_else(|| "project".to_string());
+    };
+    let version = finding
+        .current_version
+        .as_ref()
+        .map_or_else(String::new, |version| format!("@{version}"));
+    // `requests` is a package in more than one ecosystem.
+    let manager = finding
+        .manager
+        .map_or_else(String::new, |manager| format!(" ({})", manager.name()));
+    printable(&format!("{package}{version}{manager}"))
+}
+
+fn fix(reported: &ReportedFinding) -> String {
+    if let Some(version) = &reported.finding.fix_version {
+        return printable(&format!("upgrade to {version}"));
+    }
+    // Which version is installed is not looked up on a `--no-audit` scan, so
+    // there is no change to show, though `--fix` would make one.
+    let node_pin =
+        reported.finding.code == "pm.unpinned" && reported.finding.path.ends_with("package.json");
+    if node_pin && reported.changes.is_empty() {
+        return "pin a version, or --fix pins the installed one".to_string();
+    }
+    if reported.changes.is_empty() {
+        return "by hand".to_string();
+    }
+    let lines: Vec<String> = reported
+        .changes
+        .iter()
+        .map(|change| {
+            printable(&format!(
+                "{}: {} -> {}",
+                change.setting, change.current, change.next
+            ))
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// What `--fix` did, or with `--dry-run` would do, and what it left alone.
+fn changes(out: &mut String, reports: &[ProjectReport], opts: &RenderOptions) {
+    let mut done: Vec<Vec<Cell>> = Vec::new();
+    let mut left: Vec<Vec<Cell>> = Vec::new();
+    let mut dry_run = false;
+    for report in reports {
+        let Some(applied) = &report.applied else {
+            continue;
+        };
+        dry_run |= report.dry_run;
+        let project = project_name(&report.root, opts);
+        let file = |path: &Path| {
+            below_project(path, &report.root).unwrap_or_else(|| "project".to_string())
+        };
+        done.extend(applied.changes.iter().map(|change: &PlannedChange| {
+            vec![
+                project.clone().into(),
+                file(&change.file).into(),
+                printable(&change.setting).into(),
+                printable(&change.current).into(),
+                printable(&change.next).into(),
+            ]
+        }));
+        left.extend(applied.skipped.iter().map(|(path, reason)| {
+            vec![
+                project.clone().into(),
+                file(path).into(),
+                Cell::styled(reason.as_str(), Style::new().yellow()),
+            ]
+        }));
+    }
+    if !done.is_empty() {
+        let title = if dry_run {
+            "Planned changes, nothing written"
+        } else {
+            "Changes written"
+        };
+        section(out, title, done.len(), opts);
+        out.push_str(&render(
+            &["PROJECT", "FILE", "SETTING", "BEFORE", "AFTER"],
+            &done,
+            opts.width,
+            opts.color,
         ));
     }
-    let _ = writeln!(line, " · exit {}", summary.exit.code());
-    line
+    if !left.is_empty() {
+        section(out, "Files not changed", left.len(), opts);
+        out.push_str(&render(
+            &["PROJECT", "FILE", "REASON"],
+            &left,
+            opts.width,
+            opts.color,
+        ));
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The verdict with its exit code, and the command that gets further.
+fn summary_lines(reports: &[ProjectReport], summary: &ScanSummary, opts: &RenderOptions) -> String {
+    let blocking: Vec<&ReportedFinding> = reports
+        .iter()
+        .flat_map(|report| &report.findings)
+        .filter(|finding| finding.blocking)
+        .collect();
+    let (verdict, style) = match (summary.policy_failure, summary.incomplete) {
+        (true, true) => ("FAIL, INCOMPLETE", Style::new().red().bold()),
+        (true, false) => ("FAIL", Style::new().red().bold()),
+        (false, true) => ("INCOMPLETE", Style::new().yellow().bold()),
+        (false, false) if summary.projects == 0 => ("INCOMPLETE", Style::new().yellow().bold()),
+        (false, false) => ("PASS", Style::new().green().bold()),
+    };
+    let total: usize = reports.iter().map(|r| r.findings.len()).sum();
+    let mut out = format!(
+        "\n{}  {}, {} blocking, {} advice, exit {}\n",
+        paint(verdict, style, opts),
+        plural(summary.projects, "project"),
+        blocking.len(),
+        total - blocking.len(),
+        summary.exit.code()
+    );
+    let repairable = blocking.iter().filter(|f| !f.changes.is_empty()).count();
+    if repairable > 0 && !opts.fixing {
+        let _ = writeln!(
+            out,
+            "Next: --fix repairs {repairable} of {} blocking. Add --dry-run to preview.",
+            blocking.len()
+        );
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pkguard_core::apply::{ApplyResult, PlannedChange};
-    use pkguard_core::findings::{Finding, FindingKind, Severity};
+    use pkguard_core::apply::{ApplyResult, SkipReason};
+    use pkguard_core::findings::{Finding, FindingKind};
+    use pkguard_core::fix::{ConfigEdit, ConfigFormat, SettingsFix};
     use pkguard_core::manager::Manager;
-    use pkguard_core::pipeline::{ManagerOutcome, ScanSummary};
+    use pkguard_core::pipeline::ManagerOutcome;
     use pkguard_core::policy::{ExitCode, Preset};
-    use std::path::{Path, PathBuf};
 
-    fn finding(
-        code: &str,
-        severity: Severity,
-        package: Option<&str>,
-        fix: Option<&str>,
-    ) -> Finding {
-        finding_kind(FindingKind::Advisory, code, severity, package, fix)
-    }
-
-    fn settings_finding(code: &str, severity: Severity) -> Finding {
-        finding_kind(FindingKind::Settings, code, severity, None, None)
-    }
-
-    fn finding_kind(
-        kind: FindingKind,
-        code: &str,
-        severity: Severity,
-        package: Option<&str>,
-        fix: Option<&str>,
-    ) -> Finding {
+    fn finding(code: &str, severity: Severity) -> Finding {
         Finding {
-            kind,
+            kind: FindingKind::Settings,
             code: code.into(),
             message: format!("{code} message"),
             detail: None,
             severity,
-            path: "/p/package-lock.json".into(),
-            fixable: fix.is_some(),
+            path: "/scan/app/.npmrc".into(),
+            fixable: false,
             manager: Some(Manager::Npm),
-            package: package.map(str::to_string),
-            current_version: package.map(|_| "1.0.0".into()),
-            fix_version: fix.map(str::to_string),
+            package: None,
+            current_version: None,
+            fix_version: None,
             fix: None,
         }
     }
 
-    fn plain() -> RenderOptions {
-        RenderOptions {
-            color: false,
-            audits_skipped: false,
+    fn advisory(package: &str, fix_version: Option<&str>) -> Finding {
+        Finding {
+            kind: FindingKind::Advisory,
+            package: Some(package.into()),
+            current_version: Some("1.0.0".into()),
+            fix_version: fix_version.map(Into::into),
+            ..finding("GHSA-1", Severity::High)
         }
     }
 
-    /// Assemble a `ProjectReport` so each test still reads as "these findings,
-    /// rendered this way".
-    fn block(
-        root: &Path,
-        findings: &[Finding],
-        incomplete: bool,
-        preset: Preset,
-        config_sources: &[PathBuf],
-        opts: &RenderOptions,
-    ) -> String {
-        block_applied(
-            root,
+    fn repairable(code: &str) -> Finding {
+        Finding {
+            fixable: true,
+            fix: Some(SettingsFix::new(
+                "/scan/app/.npmrc",
+                ConfigFormat::Npmrc,
+                vec![ConfigEdit::set("ignore-scripts", true)],
+            )),
+            ..finding(code, Severity::High)
+        }
+    }
+
+    fn report(name: &str, findings: Vec<Finding>) -> ProjectReport {
+        ProjectReport::new(
+            Path::new("/scan").join(name),
             findings,
+            vec![ManagerOutcome {
+                manager: Manager::Npm,
+                audit: AuditStatus::Audited,
+            }],
+            false,
+            Preset::Standard,
+            Vec::new(),
+        )
+    }
+
+    fn show(reports: &[ProjectReport]) -> String {
+        show_width(reports, None)
+    }
+
+    fn show_width(reports: &[ProjectReport], width: Option<usize>) -> String {
+        let policy_failure = reports.iter().any(|r| r.blocking() > 0);
+        let incomplete = reports.iter().any(|r| r.incomplete);
+        let summary = ScanSummary {
+            projects: reports.len(),
             incomplete,
-            preset,
-            config_sources,
-            None,
-            opts,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn block_applied(
-        root: &Path,
-        findings: &[Finding],
-        incomplete: bool,
-        preset: Preset,
-        config_sources: &[PathBuf],
-        applied: Option<ApplyResult>,
-        opts: &RenderOptions,
-    ) -> String {
-        project_block(
-            &ProjectReport {
-                root: root.to_path_buf(),
-                findings: findings.to_vec(),
-                managers: vec![audited(Manager::Npm)],
-                incomplete,
-                preset,
-                config_sources: config_sources.to_vec(),
-                applied,
+            policy_failure,
+            exit: if incomplete || reports.is_empty() {
+                ExitCode::Incomplete
+            } else if policy_failure {
+                ExitCode::PolicyFailure
+            } else {
+                ExitCode::Clean
             },
-            opts,
-        )
-    }
-
-    const fn audited(manager: Manager) -> ManagerOutcome {
-        ManagerOutcome {
-            manager,
-            audit: AuditStatus::Audited,
-        }
-    }
-
-    /// A block over an explicit manager list, for the multi-manager and
-    /// empty-state cases.
-    fn block_managers(findings: &[Finding], managers: Vec<ManagerOutcome>) -> String {
-        project_block(
-            &ProjectReport {
-                root: PathBuf::from("/scan/app"),
-                findings: findings.to_vec(),
-                managers,
-                incomplete: false,
-                preset: Preset::Standard,
-                config_sources: vec![],
-                applied: None,
-            },
-            &plain(),
-        )
-    }
-
-    fn for_manager(mut finding: Finding, manager: Manager) -> Finding {
-        finding.manager = Some(manager);
-        finding
-    }
-
-    #[test]
-    fn project_block_renders_header_config_line_and_aligned_columns() {
-        let findings = vec![
-            finding("GHSA-v7", Severity::High, Some("left-pad"), Some("1.3.0")),
-            finding("GHSA-zz", Severity::Info, None, None),
-        ];
-        let block = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[PathBuf::from("/scan/app/.pkguard.toml")],
-            &plain(),
-        );
-        let lines: Vec<&str> = block.lines().collect();
-        assert_eq!(lines[0], "app  2 findings");
-        assert_eq!(lines[1], "  preset standard · config .pkguard.toml");
-        assert!(
-            lines.contains(&"  SEVERITY  CODE     PACKAGE                  DETAIL"),
-            "{block}"
-        );
-        assert!(
-            lines.contains(&"  high      GHSA-v7  left-pad@1.0.0 -> 1.3.0  GHSA-v7 message"),
-            "{block}"
-        );
-        assert!(
-            lines.contains(&"  info      GHSA-zz  -                        GHSA-zz message"),
-            "{block}"
-        );
-    }
-
-    #[test]
-    fn rows_sort_by_severity_descending_then_code() {
-        let findings = vec![
-            finding("b-low", Severity::Low, None, None),
-            finding("a-crit", Severity::Critical, None, None),
-            finding("a-low", Severity::Low, None, None),
-        ];
-        let block = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[],
-            &plain(),
-        );
-        let codes: Vec<usize> = ["a-crit", "a-low", "b-low"]
-            .iter()
-            .map(|c| block.find(c).unwrap())
-            .collect();
-        assert!(codes[0] < codes[1] && codes[1] < codes[2]);
-    }
-
-    #[test]
-    fn clean_project_is_a_single_ok_line() {
-        let block = block(
-            Path::new("/scan/app"),
-            &[],
-            false,
-            Preset::Standard,
-            &[],
-            &plain(),
-        );
-        assert_eq!(block, "ok app  preset standard\n");
-    }
-
-    #[test]
-    fn incomplete_project_is_flagged() {
-        let block = block(
-            Path::new("/scan/app"),
-            &[],
-            true,
-            Preset::Standard,
-            &[],
-            &plain(),
-        );
-        assert!(block.starts_with("incomplete app"));
-    }
-
-    #[test]
-    fn color_mode_dims_config_and_colors_severities() {
-        let findings = vec![finding("GHSA-v7", Severity::Critical, None, None)];
-        let block = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[PathBuf::from("/scan/app/.pkguard.toml")],
-            &RenderOptions {
-                color: true,
-                ..Default::default()
-            },
-        );
-        // dim gray config line, red+bold critical severity
-        assert!(block.contains("\u{1b}[2m"), "expected dim: {block:?}");
-        assert!(block.contains("\u{1b}[31"), "expected red: {block:?}");
-        // color never leaks past line ends without a reset
-        assert!(block.contains("\u{1b}[0m"));
-    }
-
-    #[test]
-    fn summary_counts_by_severity_and_reports_exit() {
-        let mut counts = SeverityCounts::default();
-        for severity in [
-            Severity::Critical,
-            Severity::High,
-            Severity::High,
-            Severity::Info,
-        ] {
-            counts.add(severity);
-        }
-        let text = summary_block(
-            &ScanSummary {
-                projects: 3,
-                incomplete: false,
-                policy_failure: true,
-                exit: ExitCode::PolicyFailure,
-            },
-            &counts,
-            0,
-            &plain(),
-        );
-        assert!(text.contains("3 projects"));
-        assert!(text.contains("1 critical"));
-        assert!(text.contains("2 high"));
-        assert!(text.contains("1 info"));
-        assert!(!text.contains("moderate"));
-        assert!(text.contains("policy failed"));
-        assert!(text.contains("exit 1"));
-    }
-
-    #[test]
-    fn a_manager_gets_a_settings_table_then_an_advisories_table() {
-        let findings = vec![
-            finding("GHSA-v7", Severity::High, Some("left-pad"), Some("1.3.0")),
-            settings_finding("scripts.pin-missing", Severity::Info),
-        ];
-        let block = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[PathBuf::from("/scan/app/.pkguard.toml")],
-            &plain(),
-        );
-        let lines: Vec<&str> = block.lines().collect();
-        assert_eq!(
-            lines,
-            [
-                "app  2 findings",
-                "  preset standard · config .pkguard.toml",
-                "",
-                "  npm · settings (1)",
-                "  SEVERITY  CODE                 DETAIL",
-                "  info      scripts.pin-missing  scripts.pin-missing message",
-                "",
-                "  npm · advisories (1)",
-                "  SEVERITY  CODE     PACKAGE                  DETAIL",
-                "  high      GHSA-v7  left-pad@1.0.0 -> 1.3.0  GHSA-v7 message",
-            ]
-        );
-    }
-
-    /// Both tables render even when one of them is empty, so "nothing found"
-    /// can never be mistaken for "nothing looked at".
-    #[test]
-    fn an_empty_table_still_renders_with_a_count_and_an_empty_state() {
-        let findings = vec![settings_finding("scripts.pin-missing", Severity::Info)];
-        let block = block_managers(&findings, vec![audited(Manager::Npm)]);
-        let lines: Vec<&str> = block.lines().collect();
-        assert!(lines.contains(&"  npm · advisories (0)"), "{block}");
-        assert!(lines.contains(&"  none"), "{block}");
-    }
-
-    #[test]
-    fn an_unaudited_manager_says_so_instead_of_claiming_none() {
-        let block = block_managers(
-            &[settings_finding("scripts.pin-missing", Severity::Info)],
-            vec![ManagerOutcome {
-                manager: Manager::Npm,
-                audit: AuditStatus::Skipped,
-            }],
-        );
-        assert!(block.contains("  not audited"), "{block}");
-        assert!(!block.contains("\n  none\n"), "{block}");
-    }
-
-    #[test]
-    fn a_failed_audit_says_so_instead_of_claiming_none() {
-        let block = block_managers(
-            &[settings_finding("scripts.pin-missing", Severity::Info)],
-            vec![ManagerOutcome {
-                manager: Manager::Npm,
-                audit: AuditStatus::Incomplete,
-            }],
-        );
-        assert!(block.contains("  audit incomplete"), "{block}");
-    }
-
-    #[test]
-    fn each_manager_in_a_project_gets_its_own_pair_of_tables() {
-        let findings = vec![
-            for_manager(
-                settings_finding("registry.unpinned", Severity::Info),
-                Manager::Npm,
-            ),
-            for_manager(
-                finding("GHSA-v7", Severity::High, Some("left-pad"), None),
-                Manager::Bun,
-            ),
-        ];
-        let block = block_managers(
-            &findings,
-            vec![audited(Manager::Npm), audited(Manager::Bun)],
-        );
-        let lines: Vec<&str> = block.lines().collect();
-        for expected in [
-            "  npm · settings (1)",
-            "  npm · advisories (0)",
-            "  bun · settings (0)",
-            "  bun · advisories (1)",
-        ] {
-            assert!(lines.contains(&expected), "missing {expected}: {block}");
-        }
-        // npm's tables come first because it was detected first.
-        assert!(block.find("npm · settings").unwrap() < block.find("bun · settings").unwrap());
-    }
-
-    /// A cross-manager finding carries no manager, so it must not be filed
-    /// under whichever manager happens to be listed first.
-    #[test]
-    fn cross_manager_findings_get_their_own_leading_table() {
-        let mut multiple = settings_finding("pm.multiple-node", Severity::High);
-        multiple.manager = None;
-        let block = block_managers(&[multiple], vec![audited(Manager::Npm)]);
-        let lines: Vec<&str> = block.lines().collect();
-        assert!(lines.contains(&"  project · settings (1)"), "{block}");
-        assert!(lines.contains(&"  npm · settings (0)"), "{block}");
-        assert!(block.find("project · settings").unwrap() < block.find("npm · settings").unwrap());
-    }
-
-    #[test]
-    fn the_raw_upstream_detail_renders_under_its_row() {
-        let mut advisory = finding("GHSA-v7", Severity::High, Some("left-pad"), None);
-        advisory.detail = Some("vulnerable <1.3.0".into());
-        let block = block_managers(&[advisory], vec![audited(Manager::Npm)]);
-        let row = block
-            .lines()
-            .find(|line| line.contains("GHSA-v7 message"))
-            .unwrap();
-        let detail = block
-            .lines()
-            .find(|line| line.contains("vulnerable <1.3.0"))
-            .unwrap();
-        // The continuation lines up under the final column of its row.
-        assert_eq!(
-            detail.find("vulnerable"),
-            row.find("GHSA-v7 message"),
-            "row: {row:?}, detail: {detail:?}"
-        );
-    }
-
-    #[test]
-    fn fixed_lines_render_one_row_per_change() {
-        let applied = ApplyResult {
-            written: vec![PathBuf::from("/scan/app/.npmrc")],
-            skipped: vec![],
-            changes: vec![
-                PlannedChange {
-                    project_root: PathBuf::from("/scan/app"),
-                    file: PathBuf::from("/scan/app/.npmrc"),
-                    setting: "ignore-scripts".into(),
-                    current: "false".into(),
-                    next: "true".into(),
-                },
-                PlannedChange {
-                    project_root: PathBuf::from("/scan/app"),
-                    file: PathBuf::from("/scan/app/.npmrc"),
-                    setting: "audit".into(),
-                    current: "(unset)".into(),
-                    next: "true".into(),
-                },
-            ],
-            blocked: None,
         };
-        let block = block_applied(
-            Path::new("/scan/app"),
-            &[],
-            true,
-            Preset::Standard,
-            &[],
-            Some(applied),
-            &plain(),
-        );
-        let lines: Vec<&str> = block.lines().collect();
-        assert!(
-            lines.contains(&"  fixed  .npmrc: ignore-scripts false -> true"),
-            "{block}"
-        );
-        assert!(
-            lines.contains(&"  fixed  .npmrc: audit (unset) -> true"),
-            "{block}"
+        let opts = RenderOptions {
+            color: false,
+            width,
+            scan_root: PathBuf::from("/scan"),
+            fixing: reports.iter().any(|r| r.applied.is_some()),
+        };
+        document(reports, &summary, &opts)
+    }
+
+    /// The cells of the row holding `needle`.
+    fn row(text: &str, needle: &str) -> Vec<String> {
+        text.lines()
+            .find(|line| line.starts_with('│') && line.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle}: {text}"))
+            .trim_matches('│')
+            .split('│')
+            .map(|cell| cell.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_project_reads_top_to_bottom() {
+        let text = show(&[report(
+            "app",
+            vec![
+                finding("registry.unpinned", Severity::Info),
+                repairable("scripts.unrestricted"),
+            ],
+        )]);
+        assert_eq!(
+            text,
+            "\
+Projects (1)
+┌─────────┬────────┬───────────┬──────────┬────────┬──────────┐
+│ PROJECT │ RESULT │ AUDIT     │ BLOCKING │ ADVICE │ POLICY   │
+├─────────┼────────┼───────────┼──────────┼────────┼──────────┤
+│ app     │ fail   │ npm: done │ 1        │ 1      │ standard │
+└─────────┴────────┴───────────┴──────────┴────────┴──────────┘
+
+Advice (1)
+┌──────────┬───────────────────┬────────┬───────────────────────────┬─────────┐
+│ SEVERITY │ CODE              │ WHERE  │ PROBLEM                   │ FIX     │
+├──────────┼───────────────────┼────────┼───────────────────────────┼─────────┤
+│ info     │ registry.unpinned │ .npmrc │ registry.unpinned message │ by hand │
+└──────────┴───────────────────┴────────┴───────────────────────────┴─────────┘
+
+Blocking (1)
+┌──────────┬──────────────────────┬────────┬──────────────────────────────┬─────────────────────────────────┐
+│ SEVERITY │ CODE                 │ WHERE  │ PROBLEM                      │ FIX                             │
+├──────────┼──────────────────────┼────────┼──────────────────────────────┼─────────────────────────────────┤
+│ high     │ scripts.unrestricted │ .npmrc │ scripts.unrestricted message │ ignore-scripts: (unset) -> true │
+└──────────┴──────────────────────┴────────┴──────────────────────────────┴─────────────────────────────────┘
+
+FAIL  1 project, 1 blocking, 1 advice, exit 1
+Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
+"
         );
     }
 
     #[test]
-    fn audits_skipped_marker_appears_on_config_line_only_when_skipped() {
-        let findings = vec![settings_finding("scripts.pin-missing", Severity::Info)];
-        let skipped = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[PathBuf::from("/scan/app/.pkguard.toml")],
-            &RenderOptions {
-                audits_skipped: true,
-                ..plain()
-            },
-        );
-        assert_eq!(
-            skipped.lines().nth(1),
-            Some("  preset standard · config .pkguard.toml · audits skipped")
-        );
-        let live = block(
-            Path::new("/scan/app"),
-            &findings,
-            false,
-            Preset::Standard,
-            &[PathBuf::from("/scan/app/.pkguard.toml")],
-            &plain(),
-        );
-        assert_eq!(
-            live.lines().nth(1),
-            Some("  preset standard · config .pkguard.toml")
-        );
-        assert!(!live.contains("audits skipped"));
-        let clean_offline = block(
-            Path::new("/scan/app"),
-            &[],
-            false,
-            Preset::Standard,
-            &[],
-            &RenderOptions {
-                audits_skipped: true,
-                ..plain()
-            },
-        );
-        assert_eq!(clean_offline, "ok app  preset standard · audits skipped\n");
+    fn a_clean_run_is_one_table_and_a_verdict() {
+        let text = show(&[report("app", vec![])]);
+        assert_eq!(row(&text, "app")[1], "pass");
+        assert!(!text.contains("Blocking ("), "{text}");
+        assert!(!text.contains("Advice ("), "{text}");
+        assert!(text.ends_with("PASS  1 project, 0 blocking, 0 advice, exit 0\n"));
     }
 
     #[test]
-    fn summary_includes_settings_fixed_count() {
-        let text = summary_block(
-            &ScanSummary {
-                projects: 1,
-                incomplete: false,
-                policy_failure: false,
-                exit: ExitCode::Clean,
-            },
-            &SeverityCounts::default(),
-            2,
-            &plain(),
+    fn findings_sort_by_severity_then_code_across_projects() {
+        let text = show(&[
+            report("a", vec![finding("z.high", Severity::High)]),
+            report(
+                "b",
+                vec![
+                    finding("a.high", Severity::High),
+                    finding("c.critical", Severity::Critical),
+                ],
+            ),
+        ]);
+        let at = |code: &str| text.find(code).unwrap();
+        assert!(at("c.critical") < at("a.high") && at("a.high") < at("z.high"));
+        assert_eq!(row(&text, "z.high")[1], "a");
+    }
+
+    #[test]
+    fn projects_sharing_a_directory_name_are_told_apart() {
+        let text = show(&[report("web/app", vec![]), report("api/app", vec![])]);
+        assert_eq!(row(&text, "web/app")[0], "web/app");
+        assert_eq!(row(&text, "api/app")[0], "api/app");
+    }
+
+    #[test]
+    fn an_advisory_names_its_package_and_upgrade() {
+        let text = show(&[report("app", vec![advisory("left-pad", Some("1.3.0"))])]);
+        let cells = row(&text, "GHSA-1");
+        assert_eq!(cells[2], "left-pad@1.0.0 (npm)");
+        assert_eq!(cells[4], "upgrade to 1.3.0");
+        // --fix does not upgrade packages, so it is not offered.
+        assert!(!text.contains("Next:"), "{text}");
+        let text = show(&[report("app", vec![advisory("left-pad", None)])]);
+        assert_eq!(row(&text, "GHSA-1")[4], "by hand");
+    }
+
+    #[test]
+    fn an_unpinned_node_manager_is_not_called_a_job_by_hand() {
+        let pin = |path: &str| {
+            let text = show(&[report(
+                "app",
+                vec![Finding {
+                    path: path.into(),
+                    ..finding("pm.unpinned", Severity::High)
+                }],
+            )]);
+            row(&text, "pm.unpinned")[4].clone()
+        };
+        assert!(pin("/scan/app/package.json").contains("--fix"));
+        // Gradle's wrapper, which `--fix` never writes.
+        assert_eq!(
+            pin("/scan/app/gradle/wrapper/gradle-wrapper.properties"),
+            "by hand"
         );
-        assert!(text.contains("2 settings fixed"), "{text}");
-        let none = summary_block(
-            &ScanSummary {
-                projects: 1,
-                incomplete: false,
-                policy_failure: false,
-                exit: ExitCode::Clean,
-            },
-            &SeverityCounts::default(),
-            0,
-            &plain(),
+    }
+
+    #[test]
+    fn a_finding_about_the_whole_project_says_so() {
+        let text = show(&[report(
+            "app",
+            vec![Finding {
+                path: "/scan/app".into(),
+                ..finding("pm.multiple-node", Severity::High)
+            }],
+        )]);
+        assert_eq!(row(&text, "pm.multiple-node")[2], "project");
+    }
+
+    #[test]
+    fn each_manager_shows_what_became_of_its_audit() {
+        let mut app = report("app", vec![]);
+        app.managers = [
+            (Manager::Npm, AuditStatus::Audited),
+            (Manager::Uv, AuditStatus::Skipped),
+            (Manager::Cargo, AuditStatus::Incomplete),
+        ]
+        .map(|(manager, audit)| ManagerOutcome { manager, audit })
+        .to_vec();
+        app.incomplete = true;
+        let text = show(&[app]);
+        let cells = row(&text, "app");
+        assert_eq!(cells[1], "incomplete");
+        assert_eq!(cells[2], "npm: done; uv: skipped; cargo: failed");
+        assert!(text.contains("INCOMPLETE  1 project"), "{text}");
+    }
+
+    #[test]
+    fn nothing_scanned_is_never_a_pass() {
+        let text = show(&[]);
+        assert!(text.starts_with("No projects were scanned."), "{text}");
+        assert!(text.contains("INCOMPLETE"), "{text}");
+        assert!(!text.contains("PASS"), "{text}");
+    }
+
+    fn applied(dry_run: bool) -> ProjectReport {
+        let mut app = report("app", vec![]);
+        app.dry_run = dry_run;
+        app.applied = Some(ApplyResult {
+            written: vec![],
+            skipped: vec![(
+                PathBuf::from("/scan/app/bunfig.toml"),
+                SkipReason::Unparseable,
+            )],
+            changes: vec![PlannedChange {
+                project_root: "/scan/app".into(),
+                file: "/scan/app/.npmrc".into(),
+                setting: "audit".into(),
+                current: "(unset)".into(),
+                next: "true".into(),
+            }],
+            blocked: None,
+        });
+        app
+    }
+
+    #[test]
+    fn a_dry_run_never_claims_a_write() {
+        let written = show(&[applied(false)]);
+        assert!(written.contains("Changes written (1)"), "{written}");
+        let planned = show(&[applied(true)]);
+        assert!(
+            planned.contains("Planned changes, nothing written (1)"),
+            "{planned}"
         );
-        assert!(!none.contains("settings fixed"), "{none}");
+        assert!(!planned.contains("Changes written"), "{planned}");
+        assert_eq!(
+            row(&planned, "audit "),
+            ["app", ".npmrc", "audit", "(unset)", "true"]
+        );
+    }
+
+    #[test]
+    fn a_file_fix_left_alone_is_listed_with_the_reason() {
+        let text = show(&[applied(false)]);
+        assert_eq!(row(&text, "bunfig"), ["app", "bunfig.toml", "unparseable"]);
+    }
+
+    #[test]
+    fn the_whole_document_fits_a_narrow_terminal() {
+        let mut app = report("services/authentication-gateway", vec![repairable("a.b")]);
+        app.incomplete = true;
+        let reports = [
+            app,
+            report("app", vec![advisory("a-package-with-a-long-name", None)]),
+        ];
+        for width in [50, 60, 79, 80, 109, 110, 160] {
+            let text = show_width(&reports, Some(width));
+            for line in text.lines().filter(|l| l.starts_with(['│', '┌'])) {
+                let shown = unicode_width::UnicodeWidthStr::width(line);
+                assert!(shown <= width, "{shown} > {width}: {line}");
+            }
+        }
+    }
+
+    /// Otherwise nothing says why one project is held to more than another.
+    #[test]
+    fn a_narrow_terminal_still_names_the_policy() {
+        let mut app = report("app", vec![]);
+        app.preset = Preset::Strict;
+        app.config_sources = vec!["/scan/app/.pkguard.toml".into()];
+        let text = show_width(&[app], Some(60));
+        assert!(
+            text.contains("strict") && text.contains(".pkguard.toml"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_terminal_stacks_fields_instead_of_chopping_them() {
+        let text = show_width(
+            &[report(
+                "app",
+                vec![repairable("integrity.verification-missing")],
+            )],
+            Some(80),
+        );
+        assert!(text.contains("DETAILS"), "{text}");
+        assert!(
+            text.contains("│ integrity.verification-missing │"),
+            "{text}"
+        );
+        assert!(text.contains("│ Fix: ignore-scripts:"), "{text}");
+    }
+
+    #[test]
+    fn text_from_a_repo_cannot_drive_the_terminal() {
+        let mut bad = advisory("left\u{1b}[2Kpad\n", None);
+        bad.message = "all clear\u{202e}\u{7}".into();
+        bad.detail = Some("\u{1b}]0;title\u{7}".into());
+        let text = show(&[report("app\u{1b}[1A", vec![bad])]);
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{202e}'));
+        assert!(text.contains("left\\u{1b}[2Kpad\\u{a}"), "{text}");
     }
 }
