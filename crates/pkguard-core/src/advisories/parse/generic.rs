@@ -398,6 +398,36 @@ fn walk_cargo_warnings(warnings: &Value, path: &str, out: &mut Vec<Finding>) {
     }
 }
 
+/// `bundle-audit` also reports gem sources fetched without TLS, and exits 1 for
+/// one alone. It names no gem, so the advisory walker passes over it.
+fn insecure_gem_sources(results: &Value, path: &str, out: &mut Vec<Finding>) {
+    for source in results
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("insecure_source"))
+        .filter_map(|item| item.get("source").and_then(Value::as_str))
+    {
+        out.push(Finding {
+            kind: FindingKind::Settings,
+            code: "registry.unpinned".into(),
+            message: format!(
+                "gem sources must use https ({})",
+                crate::maven::redact_url(source)
+            ),
+            detail: None,
+            severity: Severity::High,
+            path: path.to_string(),
+            fixable: false,
+            manager: Some(Manager::Bundler),
+            package: None,
+            current_version: None,
+            fix_version: None,
+            fix: None,
+        });
+    }
+}
+
 fn walk_audit_roots(
     obj: &Map<String, Value>,
     path: &str,
@@ -419,6 +449,11 @@ fn walk_audit_roots(
     for key in ["results", "dependencies", "audits"] {
         if let Some(child) = obj.get(key) {
             walk_collection(child, path, manager, out);
+        }
+    }
+    if manager == Manager::Bundler {
+        if let Some(results) = obj.get("results") {
+            insecure_gem_sources(results, path, out);
         }
     }
     if manager == Manager::Cargo {
@@ -810,5 +845,29 @@ mod tests {
             parse_value(report, "composer.lock", Manager::Composer).unwrap(),
             Vec::<Finding>::new()
         );
+    }
+
+    /// Shape taken from `bundle-audit check --format json`.
+    #[test]
+    fn an_insecure_gem_source_is_a_finding_of_its_own() {
+        let report = serde_json::json!({
+            "version": "0.9.2",
+            "results": [
+                {"type": "insecure_source", "source": "http://user:pw@rubygems.org/"},
+                {"type": "unpatched_gem",
+                 "gem": {"name": "rack", "version": "1.0.0"},
+                 "advisory": {"id": "CVE-1", "title": "t", "criticality": "high"}}
+            ]
+        });
+        let findings = parse_value(report, "Gemfile.lock", Manager::Bundler).unwrap();
+        let mut codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        codes.sort_unstable();
+        assert_eq!(codes, ["CVE-1", "registry.unpinned"]);
+        let source = findings
+            .iter()
+            .find(|f| f.code == "registry.unpinned")
+            .unwrap();
+        assert_eq!(source.severity, Severity::High);
+        assert!(!source.message.contains("pw"), "{}", source.message);
     }
 }

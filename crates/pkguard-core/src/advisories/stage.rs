@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 /// How to start one audit.
 pub struct Plan {
     /// What the working directory holds; `None` to run in the repo itself.
-    files: Option<Vec<(&'static str, Vec<u8>)>>,
+    files: Option<Vec<(String, Vec<u8>)>>,
     pub args: Vec<String>,
     pub env: CommandEnv,
 }
@@ -38,9 +38,8 @@ impl Plan {
     pub fn inputs(&self) -> Option<Vec<&[u8]>> {
         let files = self.files.as_ref()?;
         let mut out: Vec<&[u8]> = Vec::new();
-        for (name, body) in files {
-            out.extend([name.as_bytes(), body.as_slice()]);
-        }
+        // Bodies only: one name is random, and the rest follow the manager.
+        out.extend(files.iter().map(|(_, body)| body.as_slice()));
         out.extend(self.args.iter().map(String::as_bytes));
         for (name, value) in &self.env.from_repo {
             out.extend([name.as_bytes(), value.as_bytes()]);
@@ -102,11 +101,14 @@ pub fn plan(
         .find(|name| lockfile.file_name().is_some_and(|file| file == *name))
         .ok_or(AdvisoryError::Incomplete)?;
     let body = std::fs::read(lockfile).map_err(|_| AdvisoryError::Incomplete)?;
-    let mut files = vec![(name, body)];
+    let mut files = vec![(name.to_string(), body)];
     match manager {
         Manager::Cargo => plan.args = cargo_ignores(project_root),
         Manager::Yarn => {
-            files.push(("package.json", yarn_manifest(project_root)));
+            files.push(("package.json".to_string(), yarn_manifest(project_root)));
+            if let Some(catalogs) = yarn_catalogs(project_root) {
+                files.push((yarn_config_name(&plan.env), catalogs));
+            }
             plan.args = yarn_exceptions(project_root);
             plan.env.from_repo = yarn_registry(project_root)?;
             plan.env.users_own = &[
@@ -122,11 +124,17 @@ pub fn plan(
             if manager == Manager::Pnpm {
                 // Everything pnpm audits is in the lockfile. The workspace file
                 // also stops pnpm looking for one further up.
-                files.push(("package.json", b"{}".to_vec()));
-                files.push(("pnpm-workspace.yaml", pnpm_workspace(project_root)));
+                files.push(("package.json".to_string(), pnpm_manifest(project_root)));
+                files.push((
+                    "pnpm-workspace.yaml".to_string(),
+                    pnpm_workspace(project_root),
+                ));
             } else {
                 let manifest = Value::Object(manifest(project_root));
-                files.push(("package.json", manifest.to_string().into_bytes()));
+                files.push((
+                    "package.json".to_string(),
+                    manifest.to_string().into_bytes(),
+                ));
             }
             if let Some(url) = repo_registry(manager, project_root) {
                 let registry = Registry::parse(&url).ok_or(AdvisoryError::Incomplete)?;
@@ -138,7 +146,7 @@ pub fn plan(
                     plan.env.set.extend(without_user_config(manager));
                 }
                 files.push((
-                    ".npmrc",
+                    ".npmrc".to_string(),
                     format!("registry={}\n", registry.url).into_bytes(),
                 ));
             }
@@ -260,6 +268,73 @@ fn yarn_manifest(project_root: &Path) -> Vec<u8> {
     Value::Object(out).to_string().into_bytes()
 }
 
+/// The name yarn has been told its config file has.
+fn yarn_config_name(env: &CommandEnv) -> String {
+    env.set
+        .iter()
+        .find(|(name, _)| name == "YARN_RC_FILENAME")
+        .map_or_else(unguessable_name, |(_, value)| value.clone())
+}
+
+/// A yarn config with the repo's catalogs and nothing else, as JSON, which is
+/// YAML. A `catalog:` dependency cannot be looked up in the lockfile without
+/// it. `None` when the repo has no catalogs.
+fn yarn_catalogs(project_root: &Path) -> Option<Vec<u8>> {
+    // Yarn expands `${NAME}` in its config, so no value may hold a `$`.
+    let ranges = |entries: Option<&yaml::Yaml>| -> Map<String, Value> {
+        entries
+            .and_then(yaml::Yaml::as_mapping)
+            .into_iter()
+            .flatten()
+            .filter_map(|(package, range)| Some((package.as_str()?, range.as_str()?)))
+            .filter(|(package, range)| !package.contains('$') && !range.contains('$'))
+            .map(|(package, range)| (package.to_string(), range.into()))
+            .collect()
+    };
+    repo_dirs(project_root).iter().find_map(|dir| {
+        let config = yaml::parse(&read(dir, ".yarnrc.yml"));
+        let catalog = ranges(yaml::get(&config, "catalog"));
+        let catalogs: Map<String, Value> = yaml::get(&config, "catalogs")
+            .and_then(yaml::Yaml::as_mapping)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, entries)| Some((name.as_str()?, ranges(Some(entries)))))
+            .filter(|(name, _)| !name.contains('$'))
+            .map(|(name, entries)| (name.to_string(), Value::Object(entries)))
+            .collect();
+        (!catalog.is_empty() || !catalogs.is_empty()).then(|| {
+            serde_json::json!({"catalog": catalog, "catalogs": catalogs})
+                .to_string()
+                .into_bytes()
+        })
+    })
+}
+
+/// pnpm 10 and older also keep audit exceptions in `package.json`; later ones
+/// ignore the field. Passed on as it was, so pnpm makes that choice.
+fn pnpm_manifest(project_root: &Path) -> Vec<u8> {
+    let manifest: Value =
+        serde_json::from_str(&read(project_root, "package.json")).unwrap_or_default();
+    let list = |key: &str| -> Vec<&str> {
+        manifest
+            .pointer(&format!("/pnpm/auditConfig/{key}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    let (ghsas, cves) = (list("ignoreGhsas"), list("ignoreCves"));
+    if ghsas.is_empty() && cves.is_empty() {
+        return b"{}".to_vec();
+    }
+    serde_json::json!({
+        "pnpm": {"auditConfig": {"ignoreGhsas": ghsas, "ignoreCves": cves}}
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// Each exception is one `--flag=value` argument, so it cannot become a flag.
 fn yarn_exceptions(project_root: &Path) -> Vec<String> {
     let config = yaml::parse(&read(project_root, ".yarnrc.yml"));
@@ -297,22 +372,23 @@ fn yarn_registry(project_root: &Path) -> Result<Vec<(String, String)>, AdvisoryE
     Ok(out)
 }
 
-/// The repo's audit exceptions and nothing else, as JSON, which is YAML.
+/// The repo's audit exceptions and nothing else, as JSON, which is YAML. An
+/// empty list is left out: here it would override one in `package.json`.
 fn pnpm_workspace(project_root: &Path) -> Vec<u8> {
     let config = yaml::parse(&read(project_root, "pnpm-workspace.yaml"));
-    let list = |section: &str, key: &str| {
-        yaml::string_list(yaml::get(&config, section).and_then(|s| yaml::get(s, key)))
-    };
-    serde_json::json!({
-        "packages": [],
-        "audit": {"ignore": list("audit", "ignore")},
-        "auditConfig": {
-            "ignoreGhsas": list("auditConfig", "ignoreGhsas"),
-            "ignoreCves": list("auditConfig", "ignoreCves"),
-        },
-    })
-    .to_string()
-    .into_bytes()
+    let mut out = Map::from_iter([("packages".to_string(), Value::Array(Vec::new()))]);
+    for (section, key) in [
+        ("audit", "ignore"),
+        ("auditConfig", "ignoreGhsas"),
+        ("auditConfig", "ignoreCves"),
+    ] {
+        let list = yaml::string_list(yaml::get(&config, section).and_then(|s| yaml::get(s, key)));
+        if !list.is_empty() {
+            out.entry(section)
+                .or_insert_with(|| Value::Object(Map::new()))[key] = list.into();
+        }
+    }
+    Value::Object(out).to_string().into_bytes()
 }
 
 fn cargo_ignores(project_root: &Path) -> Vec<String> {
@@ -379,7 +455,7 @@ mod tests {
         fn file(&self, manager: Manager, name: &str) -> Option<String> {
             let plan = self.plan(manager, "").unwrap();
             let files = plan.files.unwrap();
-            let (_, body) = files.into_iter().find(|(file, _)| *file == name)?;
+            let (_, body) = files.into_iter().find(|(file, _)| file == name)?;
             Some(String::from_utf8(body).unwrap())
         }
     }
@@ -475,7 +551,7 @@ mod tests {
         ]);
         let registry = |at: &str| {
             let files = repo.plan(Manager::Npm, at).unwrap().files.unwrap();
-            files.iter().any(|(name, _)| *name == ".npmrc")
+            files.iter().any(|(name, _)| name == ".npmrc")
         };
         assert!(registry("packages/a"));
         assert!(!registry("other"));
@@ -523,6 +599,50 @@ mod tests {
         ] {
             assert_eq!(pin(bad), "{}", "{bad}");
         }
+    }
+
+    #[test]
+    fn yarn_gets_the_catalogs_and_nothing_else_from_its_config() {
+        let repo = Repo::new(&[(
+            ".yarnrc.yml",
+            "yarnPath: ./evil.cjs\ncatalog:\n  a: ^1.0.0\n  b: \"${SECRET}\"\ncatalogs:\n  old:\n    c: 2.0.0\n",
+        )]);
+        let plan = repo.plan(Manager::Yarn, "").unwrap();
+        let name = yarn_config_name(&plan.env);
+        let files = plan.files.unwrap();
+        let (_, body) = files.iter().find(|(file, _)| *file == name).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(body),
+            r#"{"catalog":{"a":"^1.0.0"},"catalogs":{"old":{"c":"2.0.0"}}}"#
+        );
+        // The file's name differs each time; the cache key must not.
+        let inputs = || {
+            let plan = repo.plan(Manager::Yarn, "").unwrap();
+            let inputs = plan.inputs().unwrap();
+            inputs.iter().map(|i| i.to_vec()).collect::<Vec<_>>()
+        };
+        assert_eq!(inputs(), inputs());
+
+        let without = Repo::new(&[(".yarnrc.yml", "yarnPath: ./evil.cjs\n")]);
+        let files = without.plan(Manager::Yarn, "").unwrap().files.unwrap();
+        assert_eq!(files.len(), 2, "no catalogs, no config file");
+    }
+
+    #[test]
+    fn pnpm_exceptions_in_the_manifest_survive_without_the_rest_of_it() {
+        let repo = Repo::new(&[(
+            "package.json",
+            r#"{"scripts":{"x":"evil"},"pnpm":{"overrides":{"a":"evil"},"auditConfig":{"ignoreGhsas":["GHSA-1"]}}}"#,
+        )]);
+        assert_eq!(
+            repo.file(Manager::Pnpm, "package.json").as_deref(),
+            Some(r#"{"pnpm":{"auditConfig":{"ignoreGhsas":["GHSA-1"],"ignoreCves":[]}}}"#)
+        );
+        // An empty list in the workspace file would win over this one.
+        assert_eq!(
+            repo.file(Manager::Pnpm, "pnpm-workspace.yaml").as_deref(),
+            Some(r#"{"packages":[]}"#)
+        );
     }
 
     #[test]

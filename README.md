@@ -48,7 +48,7 @@ So npm, pnpm, yarn, bun and `cargo-audit` never run in the repo. pkguard makes a
 | all five | the lockfile |
 | npm, yarn, bun | from `package.json`: name, version, workspaces, dependencies, and overrides. Never scripts |
 | npm, pnpm, bun | the registry, if it is a plain URL |
-| yarn | the registry, the ignored advisories, and a pinned yarn 2 or later |
+| yarn | the registry, catalog versions, the ignored advisories, and a pinned yarn 2 or later |
 | pnpm, cargo | the ignored advisories |
 
 uv, composer, bundler and osv-scanner run in the repo. Composer runs with `--no-plugins --no-scripts`. Before `--fix` writes, `git status` runs with the repo's hooks, filters, and fetch commands switched off.
