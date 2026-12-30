@@ -343,7 +343,7 @@ For CocoaPods, from `Podfile` and `Podfile.lock`:
 
 Both manifests are read as text, not run, so a dependency built in Swift or Ruby logic is not seen.
 
-Lists of ignored advisories (pnpm `audit.ignore`, yarn `npmAuditIgnoreAdvisories` and `npmAuditExcludePackages`, uv `audit.ignore`, composer `policy.advisories`) are shown as `audit.exceptions` (info). A `*` there is `audit.disabled`, high.
+Lists of ignored advisories (pnpm `audit.ignore` and `auditConfig`, yarn `npmAuditIgnoreAdvisories` and `npmAuditExcludePackages`, uv `audit.ignore`, composer `policy.advisories`) are shown as `audit.exceptions` (info). A `*` there is `audit.disabled`, high.
 
 Relying on a safe default instead of pinning it is reported as `info` (`moderate` under strict) rather than a failure. Finding codes are stable across releases: new codes get added, but a released code is never renamed or removed, so anything keying off codes keeps working.
 

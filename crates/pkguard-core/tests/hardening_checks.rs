@@ -503,7 +503,7 @@ fn switching_off_composer_blocking_is_flagged_and_fixed() {
 #[test]
 fn audit_exceptions_are_listed_and_a_star_switches_the_audit_off() {
     type Case = fn(&str) -> Vec<(&'static str, String)>;
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         |id| {
             yarn(
                 "4.19.0",
@@ -520,6 +520,14 @@ fn audit_exceptions_are_listed_and_a_star_switches_the_audit_off() {
             pnpm(&format!(
                 "audit:\n  level: high\n  ignore:\n    - \"{id}\"\n"
             ))
+        },
+        |id| pnpm(&format!("auditConfig:\n  ignoreGhsas:\n    - \"{id}\"\n")),
+        |id| {
+            let mut files = pnpm("");
+            files[0].1 = format!(
+                r#"{{"packageManager":"pnpm@10.0.0","pnpm":{{"auditConfig":{{"ignoreCves":["{id}"]}}}}}}"#
+            );
+            files
         },
         |id| uv(&format!("[tool.uv.audit]\nignore = [\"{id}\"]\n")),
         |id| {

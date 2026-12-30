@@ -432,13 +432,38 @@ pub fn pnpm_settings(
         uses_allow_builds,
     ));
     findings.extend(integrity::pnpm_tls(&yaml_value, &yaml_path));
-    let audit = yaml::get(&yaml_value, "audit");
-    findings.extend(audit_gate::exceptions(
-        &yaml::string_list(audit.and_then(|a| yaml::get(a, "ignore"))),
-        "audit.ignore",
-        &yaml_path,
-        Manager::Pnpm,
-    ));
+    let workspace_list = |section: &str, key: &str| {
+        yaml::string_list(yaml::get(&yaml_value, section).and_then(|s| yaml::get(s, key)))
+    };
+    // pnpm 10 and older read the same lists from package.json.
+    let manifest = manifest_json(project_root);
+    let manifest_list = |key: &str| {
+        json_names(
+            manifest
+                .as_ref()
+                .and_then(|m| m.pointer(&format!("/pnpm/auditConfig/{key}"))),
+        )
+    };
+    let workspace: Vec<String> = [
+        workspace_list("audit", "ignore"),
+        workspace_list("auditConfig", "ignoreGhsas"),
+        workspace_list("auditConfig", "ignoreCves"),
+    ]
+    .concat();
+    let in_manifest: Vec<String> =
+        [manifest_list("ignoreGhsas"), manifest_list("ignoreCves")].concat();
+    let manifest_path = project_root.join("package.json");
+    for (ignored, setting, path) in [
+        (workspace, "audit.ignore", &yaml_path),
+        (in_manifest, "pnpm.auditConfig", &manifest_path),
+    ] {
+        findings.extend(audit_gate::exceptions(
+            &ignored,
+            setting,
+            path,
+            Manager::Pnpm,
+        ));
+    }
     findings.extend(lockfile::pnpm_trust_bypass(&yaml_value, &yaml_path));
     findings.extend(lockfile::pnpm_run_verify(
         &yaml_value,
