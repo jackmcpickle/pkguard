@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(npm["auditArgv"], json!(["npm", "audit", "--json"]));
         assert_eq!(npm["ported"], true);
         let pnpm = managers.iter().find(|m| m["name"] == "pnpm").unwrap();
-        assert_eq!(pnpm["auditArgv"], json!(["pnpm", "audit", "--json"]));
+        assert_eq!(pnpm["auditArgv"], json!(Manager::Pnpm.audit_argv()));
         assert_eq!(pnpm["ported"], true);
         for name in ["yarn", "bun", "uv", "cargo", "composer", "bundler", "maven"] {
             let manager = managers.iter().find(|m| m["name"] == name).unwrap();

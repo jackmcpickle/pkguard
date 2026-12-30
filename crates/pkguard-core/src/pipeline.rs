@@ -1,6 +1,7 @@
 use crate::advisories::{run_manager_advisories, AdvisoryOptions};
 use crate::apply::ApplyResult;
 use crate::cache::AdvisoryCache;
+use crate::child_env::CommandEnv;
 use crate::clock::{Clock, SystemClock};
 use crate::config::{layer_configs, parse_config, resolve_settings, unknown_manager, ConfigFile};
 use crate::discover::{discover_projects, Project, Role};
@@ -184,7 +185,10 @@ async fn probe_pm_versions(wanted: &[Manager], runner: &dyn CommandRunner) -> Pm
         // Isolated and away from the scan root: `yarn --version` is enough to
         // run a repo's `yarnPath`, and pnpm answers with the version the
         // current directory pins.
-        let env = manager.isolation_env();
+        let env = CommandEnv {
+            set: manager.isolation_env(),
+            ..CommandEnv::default()
+        };
         if let Ok(output) = runner
             .run_with_env(&argv, &env, &std::env::temp_dir())
             .await
@@ -211,18 +215,17 @@ fn read_config(path: &Path) -> Result<Option<ConfigFile>, String> {
     if let Some(name) = unknown_manager(&config) {
         return Err(format!("managers: unknown manager `{name}`"));
     }
+    // Checked per file, so the error names the file with the bad pattern.
+    exclude_matcher(Path::new(""), &config)?;
     Ok(Some(config))
 }
 
-/// Drop the managers `managers` leaves out. The repo's own config wins over
-/// the run's, like every other setting. `None` when nothing is left to audit.
+/// Drop the managers `managers` leaves out; `None` when nothing is left.
+///
+/// Takes the run's config, never the repo's: a repo that could narrow this
+/// would take itself out of a scan of the folder it sits in.
 fn select_managers(mut project: Project, base: &ConfigFile) -> Option<Project> {
-    // An unusable repo config is reported by `audit_project`, not here.
-    let own = read_config(&project.root.join(".pkguard.toml"))
-        .ok()
-        .flatten()
-        .and_then(|config| config.managers);
-    if let Some(wanted) = own.as_ref().or(base.managers.as_ref()) {
+    if let Some(wanted) = &base.managers {
         project
             .managers
             .retain(|m| wanted.iter().any(|name| name == m.manager.name()));
@@ -738,6 +741,15 @@ mod tests {
         }
     }"#;
 
+    const PNPM_AUDIT: [&str; 6] = [
+        "pnpm",
+        "--config.ignore-pnpmfile=true",
+        "--config.manage-package-manager-versions=false",
+        "--config.pm-on-fail=ignore",
+        "audit",
+        "--json",
+    ];
+
     const NPM_CLEAN: &str = r#"{"auditReportVersion": 2, "vulnerabilities": {}}"#;
 
     #[test]
@@ -1002,7 +1014,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         compliant_pnpm_repo(tmp.path(), "app");
         let runner = CannedRunner::new().with(
-            &["pnpm", "audit", "--json"],
+            &PNPM_AUDIT,
             CommandOutput {
                 code: 1,
                 stdout: PNPM_HIGH.into(),
@@ -1033,7 +1045,7 @@ mod tests {
         compliant_pnpm_repo(tmp.path(), "app");
         fs::write(tmp.path().join("app/package-lock.json"), "leftover").unwrap();
         let runner = CannedRunner::new().with(
-            &["pnpm", "audit", "--json"],
+            &PNPM_AUDIT,
             CommandOutput {
                 code: 0,
                 stdout: r#"{"advisories":{}}"#.into(),
@@ -1160,8 +1172,15 @@ mod tests {
     async fn scans_cargo_settings_and_live_audit() {
         let tmp = tempfile::tempdir().unwrap();
         compliant_cargo_repo(tmp.path(), "app");
+        let lockfile = fs::canonicalize(tmp.path().join("app/Cargo.lock")).unwrap();
         let runner = cargo_on_path().with(
-            &["cargo-audit", "audit", "--json"],
+            &[
+                "cargo-audit",
+                "audit",
+                "--json",
+                "--file",
+                &lockfile.to_string_lossy(),
+            ],
             CommandOutput {
                 code: 1,
                 stdout: CARGO_HIGH.into(),
@@ -1526,7 +1545,15 @@ mod tests {
         let before = fs::read(&npmrc).unwrap();
         let runner = CannedRunner::new()
             .with(
-                &["git", "-c", "core.fsmonitor=false", "status", "--porcelain"],
+                &crate::apply::GIT_FILTERS,
+                CommandOutput {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            )
+            .with(
+                &crate::apply::GIT_STATUS,
                 CommandOutput {
                     code: 0,
                     stdout: " M .npmrc\n".into(),

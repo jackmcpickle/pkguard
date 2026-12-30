@@ -46,13 +46,13 @@ fn int_prefix(part: &str) -> Option<i64> {
     }
 }
 
-/// A `.yarnrc.yml` stand-in nobody can create ahead of time.
-fn unguessable_rc_name() -> String {
+/// A file name nobody can create ahead of time, for "read no config".
+pub(crate) fn unguessable_name() -> String {
     use std::hash::{BuildHasher, Hasher};
     let nonce = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish();
-    format!(".pkguard-no-config-{nonce:016x}.yml")
+    format!(".pkguard-no-config-{nonce:016x}")
 }
 
 impl PackageManagerPin {
@@ -199,7 +199,17 @@ impl Manager {
     pub fn audit_argv(self) -> Option<Vec<&'static str>> {
         match self {
             Self::Npm => Some(vec!["npm", "audit", "--json"]),
-            Self::Pnpm => Some(vec!["pnpm", "audit", "--json"]),
+            // The repo's `pnpm-workspace.yaml` beats the environment on pnpm
+            // 10, but nothing beats the command line. `--ignore-pnpmfile` as a
+            // flag of its own is rejected by `pnpm audit` there.
+            Self::Pnpm => Some(vec![
+                "pnpm",
+                "--config.ignore-pnpmfile=true",
+                "--config.manage-package-manager-versions=false",
+                "--config.pm-on-fail=ignore",
+                "audit",
+                "--json",
+            ]),
             Self::Yarn => Some(vec!["yarn", "npm", "audit", "--json"]),
             Self::Bun => Some(vec!["bun", "audit", "--json"]),
             Self::Uv => Some(vec!["uv", "audit", "--output-format", "json", "--frozen"]),
@@ -263,11 +273,14 @@ impl Manager {
     ///
     /// - pnpm loads `.pnpmfile.cjs` for every command, and downloads and runs
     ///   whichever pnpm `packageManager` names from the registry the repo's
-    ///   `.npmrc` names. pnpm 10 and older read `npm_config_*`, 11 and later
-    ///   `pnpm_config_*`.
+    ///   `.npmrc` names. `audit_argv` turns both off for the audit; these cover
+    ///   the version probe.
     /// - yarn runs `yarnPath` and `plugins` from `.yarnrc.yml`. Pointing it at
     ///   a config name that does not exist is the one switch that covers both.
     ///   The name is random so that a repo cannot supply that file.
+    /// - yarn and pnpm are often Corepack shims, and Corepack reads
+    ///   `.corepack.env` from the repo, which can let `packageManager` name a
+    ///   script to download and run.
     #[must_use]
     pub fn isolation_env(self) -> Vec<(String, String)> {
         let fixed = |pairs: &[(&str, &str)]| {
@@ -282,8 +295,12 @@ impl Manager {
                 ("npm_config_ignore_pnpmfile", "true"),
                 ("pnpm_config_pm_on_fail", "ignore"),
                 ("npm_config_manage_package_manager_versions", "false"),
+                ("COREPACK_ENV_FILE", "0"),
             ]),
-            Self::Yarn => vec![("YARN_RC_FILENAME".to_string(), unguessable_rc_name())],
+            Self::Yarn => vec![
+                ("YARN_RC_FILENAME".to_string(), unguessable_name()),
+                ("COREPACK_ENV_FILE".to_string(), "0".to_string()),
+            ],
             _ => Vec::new(),
         }
     }
@@ -306,6 +323,14 @@ impl Manager {
             | Self::Pip
             | Self::Pipenv => &[],
         }
+    }
+
+    /// False when one lockfile does not stand for everything the audit reads.
+    /// The Gradle audit walks the whole build, where each subproject can have a
+    /// lockfile and scanner config of its own.
+    #[must_use]
+    pub const fn audit_is_cacheable(self) -> bool {
+        !matches!(self, Self::Gradle)
     }
 
     /// True when `audit_argv` ends in a flag that takes the detected lockfile
@@ -765,7 +790,17 @@ mod tests {
     #[test]
     fn audit_argvs_match_ts_contract() {
         let expect = [
-            (Manager::Pnpm, vec!["pnpm", "audit", "--json"]),
+            (
+                Manager::Pnpm,
+                vec![
+                    "pnpm",
+                    "--config.ignore-pnpmfile=true",
+                    "--config.manage-package-manager-versions=false",
+                    "--config.pm-on-fail=ignore",
+                    "audit",
+                    "--json",
+                ],
+            ),
             (Manager::Yarn, vec!["yarn", "npm", "audit", "--json"]),
             (Manager::Bun, vec!["bun", "audit", "--json"]),
             (

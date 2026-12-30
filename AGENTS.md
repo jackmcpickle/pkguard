@@ -32,6 +32,8 @@ node --test scripts/*.test.mjs scripts/*.test.cjs                          # rel
 - Settings checks are organized by check family (`settings/checks/`), not by manager.
 - A manager's config file and format come from `Manager` (`config_format`, `write_target`). Never restate them in a check module.
 - A scan must be safe on an untrusted repo. An audit command that would run repo-supplied code is switched off in `Manager::audit_argv` or `Manager::isolation_env`, and `crates/pkguard/tests/untrusted_repo.rs` proves it.
+- An audit starts from the allowlist in `child_env.rs`, never the inherited environment. A credential may be passed only where the repo cannot redirect it (`advisories/isolation.rs`).
+- When a switch protects against repo config, check that repo config cannot override it, on every supported major of the real tool. The command line usually wins; the environment often does not.
 - Never write a setting without checking a released version of the tool accepts it. Docs describe unreleased settings, and one unknown key stops yarn and uv from running.
 - The core has exactly two injection seams: `CommandRunner` (subprocesses) and `Clock` (the current date). Anything else that reaches outside the process needs a decision first.
 - The docs domain is pkguard.dev.

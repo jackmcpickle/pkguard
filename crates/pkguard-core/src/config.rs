@@ -64,6 +64,7 @@ pub struct AgenticConfig {
 pub struct ConfigFile {
     pub preset: Option<Preset>,
     /// Managers to audit; the rest are left out of the scan. Absent means all.
+    /// Like `exclude`, read from the user and scan-root config only.
     pub managers: Option<Vec<String>>,
     /// Max concurrent audits, 0 for the default. A run has one limit, so this
     /// is read from the user and scan-root config only.

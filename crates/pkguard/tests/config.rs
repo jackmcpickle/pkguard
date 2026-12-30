@@ -95,22 +95,6 @@ fn managers_limits_the_scan_and_drops_projects_with_none_left() {
 }
 
 #[test]
-fn a_repos_own_managers_win_over_the_scan_roots() {
-    let tmp = tempfile::tempdir().unwrap();
-    repos(tmp.path());
-    fs::write(tmp.path().join(".pkguard.toml"), "managers = [\"npm\"]\n").unwrap();
-    fs::write(
-        tmp.path().join("rust/.pkguard.toml"),
-        "managers = [\"cargo\"]\n",
-    )
-    .unwrap();
-    assert_eq!(
-        found(tmp.path()),
-        expect(&[("both", &["npm"]), ("rust", &["cargo"])])
-    );
-}
-
-#[test]
 fn leaving_nothing_to_audit_is_not_a_pass() {
     let tmp = tempfile::tempdir().unwrap();
     repos(tmp.path());
@@ -129,8 +113,9 @@ fn a_manager_name_pkguard_does_not_know_stops_the_scan() {
     assert!(stderr.contains("unknown manager `nmp`"), "{stderr}");
 }
 
-/// Each audit takes a lock directory and holds it briefly; finding it taken
-/// means two ran at once.
+/// Each audit announces itself, then waits for a second one to do the same.
+/// With one job no second one can start, so every wait runs out. With four,
+/// the first two release each other however slow the machine is.
 #[test]
 fn jobs_from_the_config_limits_concurrency() {
     let tmp = tempfile::tempdir().unwrap();
@@ -141,21 +126,29 @@ fn jobs_from_the_config_limits_concurrency() {
         fs::write(root.join(name).join("package-lock.json"), name).unwrap();
     }
     fs::create_dir_all(root.join("bin")).unwrap();
+    let running = root.join("running");
     let npm = root.join("bin/npm");
-    fs::write(
-        &npm,
-        format!(
-            "#!/bin/sh\n[ \"$1\" = audit ] || exit 0\nmkdir '{0}/lock' || touch '{0}/overlap'\nsleep 0.2\nrmdir '{0}/lock'\necho '{{\"auditReportVersion\":2,\"vulnerabilities\":{{}}}}'\n",
-            root.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    // `tries` bounds the wait: short when none should come, long when one must.
+    let install = |tries: u32| {
+        fs::create_dir_all(&running).unwrap();
+        fs::write(
+            &npm,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = audit ] || exit 0\ntouch '{0}'/$$\ni=0\nwhile [ $i -lt {tries} ]; do\n  [ \"$(ls '{0}' | wc -l)\" -gt 1 ] && touch '{1}/overlap' && break\n  sleep 0.05; i=$((i+1))\ndone\n[ -f '{1}/overlap' ] || rm '{0}'/$$\necho '{{\"auditReportVersion\":2,\"vulnerabilities\":{{}}}}'\n",
+                running.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    };
 
     fs::write(root.join(".pkguard.toml"), "jobs = 1\n").unwrap();
+    install(4);
     scan(root, &["--no-cache"]);
     assert!(!root.join("overlap").exists(), "jobs = 1 was not applied");
     // The flag wins, which also shows the check above can fail.
+    install(200);
     scan(root, &["--no-cache", "--jobs", "4"]);
     assert!(
         root.join("overlap").exists(),

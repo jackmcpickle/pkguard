@@ -186,7 +186,9 @@ Yes. `pkguard scan` never writes files. Writing only happens when you pass
 `--fix`, and `--fix` refuses to run on a dirty git tree unless you add
 `--force`. Use `--fix --dry-run` to preview the changes. The live audit runs
 package managers inside the repo with repo-supplied code (yarn `yarnPath` and
-plugins, pnpm pnpmfiles, cargo aliases, composer plugins) switched off. Pass
+plugins, pnpm pnpmfiles, Corepack env files, cargo aliases, composer plugins)
+switched off, and without your environment variables or tokens the repo could
+redirect. Pass
 `--no-audit` to run no package manager at all.
 
 **Does it cost anything?**

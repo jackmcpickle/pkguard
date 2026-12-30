@@ -1,13 +1,13 @@
 // The parsers are crate-internal: `parse_output` below is the only place a
 // parser is chosen, and reaching one directly bypasses that choice. A caller
 // outside the crate wants `run_manager_advisories`.
+pub(crate) mod isolation;
 pub(crate) mod parse;
 
 use crate::cache::{audit_key, AdvisoryCache};
 use crate::discover::DetectedManager;
 use crate::exec::CommandRunner;
 use crate::findings::Finding;
-use crate::format::yaml;
 use crate::manager::Manager;
 use std::path::Path;
 
@@ -111,34 +111,6 @@ fn lockfile_arg(path: &Path) -> String {
     }
 }
 
-/// What `yarn npm audit` still needs from a `.yarnrc.yml` it is not allowed to
-/// read (see `Manager::isolation_env`): the registry to ask and the repo's own
-/// exceptions. Everything is passed as one `--flag=value` argument, so a value
-/// cannot become a flag.
-fn yarn_context(project_root: &Path) -> (Vec<String>, Vec<(String, String)>) {
-    let raw = std::fs::read_to_string(project_root.join(".yarnrc.yml")).unwrap_or_default();
-    let config = yaml::parse(&raw);
-    let mut args = Vec::new();
-    for (key, flag) in [
-        ("npmAuditIgnoreAdvisories", "--ignore"),
-        ("npmAuditExcludePackages", "--exclude"),
-    ] {
-        for value in yaml::string_list(yaml::get(&config, key)) {
-            args.push(format!("{flag}={value}"));
-        }
-    }
-    let mut env = Vec::new();
-    for (key, name) in [
-        ("npmRegistryServer", "YARN_NPM_REGISTRY_SERVER"),
-        ("npmAuditRegistry", "YARN_NPM_AUDIT_REGISTRY"),
-    ] {
-        if let Some(url) = yaml::get(&config, key).and_then(yaml::as_str) {
-            env.push((name.to_string(), url.to_string()));
-        }
-    }
-    (args, env)
-}
-
 /// Run a manager's own audit command and turn its output into advisories,
 /// serving a cached result when the lockfile digest still matches.
 ///
@@ -164,8 +136,11 @@ pub async fn run_manager_advisories(
     let digest = manager
         .lockfile_path
         .as_deref()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|bytes| audit_key(manager.manager, project_root, &bytes));
+        .filter(|_| manager.manager.audit_is_cacheable())
+        .and_then(|lockfile| {
+            let bytes = std::fs::read(lockfile).ok()?;
+            Some(audit_key(manager.manager, project_root, lockfile, &bytes))
+        });
 
     if let Some(key) = digest.as_deref() {
         if !opts.refresh && !opts.no_cache {
@@ -200,14 +175,10 @@ pub async fn run_manager_advisories(
         };
         argv.push(lockfile_arg(lockfile));
     }
-    let mut env = manager.manager.isolation_env();
-    if manager.manager == Manager::Yarn {
-        let (exceptions, extra) = yarn_context(project_root);
-        argv.extend(exceptions);
-        env.extend(extra);
-    }
+    let isolated = isolation::isolate(manager.manager, project_root)?;
+    argv.extend(isolated.args);
     let output = runner
-        .run_with_env(&argv, &env, project_root)
+        .run_with_env(&argv, &isolated.env, &isolated.cwd)
         .await
         .map_err(|_| AdvisoryError::Incomplete)?;
     if output.code == OSV_NO_PACKAGES && manager.manager.audit_is_osv_scanner() {
@@ -338,7 +309,13 @@ mod tests {
             ]]
         );
         let env = &runner.run_envs()[0];
-        let value = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let value = |name: &str| {
+            env.set
+                .iter()
+                .chain(&env.from_repo)
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(value("YARN_NPM_REGISTRY_SERVER"), Some("https://npm.corp"));
         assert_eq!(value("YARN_NPM_AUDIT_REGISTRY"), Some("https://audit.corp"));
         let rc = value("YARN_RC_FILENAME").unwrap();
@@ -539,8 +516,15 @@ mod tests {
             lockfile_path: Some(tmp.path().join("Cargo.lock")),
             config_path: None,
         };
+        let lockfile = fs::canonicalize(tmp.path().join("Cargo.lock")).unwrap();
         let runner = CannedRunner::new().with(
-            &["cargo-audit", "audit", "--json"],
+            &[
+                "cargo-audit",
+                "audit",
+                "--json",
+                "--file",
+                &lockfile.to_string_lossy(),
+            ],
             CommandOutput {
                 code: 128,
                 stdout: String::new(),

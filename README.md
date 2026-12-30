@@ -44,13 +44,24 @@ A scan should be safe on a repo nobody has reviewed. Settings checks only read f
 | Manager | What the repo could run | How pkguard stops it |
 |---|---|---|
 | yarn | `yarnPath` and `plugins` in `.yarnrc.yml` | yarn is not shown the file. pkguard passes on `npmRegistryServer`, `npmAuditRegistry`, and the audit ignore lists itself |
-| pnpm | `.pnpmfile.cjs`, and the pnpm version `packageManager` names | the pnpmfile is ignored, and the pnpm on your `PATH` is used |
-| cargo | an `audit` alias in `.cargo/config.toml`, or a toolchain inside the repo | `cargo-audit` is run directly, and only when there is a `Cargo.lock` |
+| pnpm | `.pnpmfile.cjs`, and the pnpm version `packageManager` names | both are off on the command line, which `pnpm-workspace.yaml` cannot override |
+| yarn, pnpm through Corepack | a script named by `packageManager`, allowed by a `.corepack.env` in the repo | Corepack does not read the file |
+| cargo | an `audit` alias in `.cargo/config.toml`, or a toolchain inside the repo | `cargo-audit` is run directly, outside the repo, and only when there is a `Cargo.lock`. The repo's `advisories.ignore` still applies; the rest of its `audit.toml` does not |
 | composer | plugins in `vendor/` | `--no-plugins --no-scripts` |
+| git, before `--fix` writes | hooks and filters in a copied `.git/config` | switched off for `git status` |
 
-Two limits to know about. pnpm still downloads any `configDependencies` the repo declares into its `node_modules`, without running them. And a repo chooses its own registry and `.pkguard.toml`, so a hostile repo can make its own result look clean, but not anyone else's: cached results belong to one project and its config. Use `--no-audit` to run no package manager at all.
+### Your credentials
 
-Because yarn does not see `.yarnrc.yml` or `~/.yarnrc.yml`, a private registry that needs a login has to get it from the environment (`YARN_NPM_AUTH_TOKEN`). Without it the audit fails and the run exits `2`.
+The repo chooses which registry its audit asks, so an audit does not get your environment. It gets a short list of harmless variables such as `PATH`, `HOME`, and certificate paths.
+
+- **npm, pnpm, bun:** your `~/.npmrc` works as usual, including variables it refers to such as `${NPM_TOKEN}`. It is withheld when the repo's own config could read or redirect a token: when it expands variables, or sets a proxy, a plain `http://` registry, or certificate options. A committed `.npmrc` holding `${NPM_TOKEN}` counts as that. Put the token in `~/.npmrc` instead.
+- **yarn:** `YARN_NPM_AUTH_TOKEN` is passed on only when the repo names no registry, or when you name one yourself with `YARN_NPM_REGISTRY_SERVER`. Yours beats the repo's.
+
+When a registry turns down an audit that lacks a credential, the run exits `2` rather than reporting a clean project.
+
+### Limits
+
+pnpm still downloads any `configDependencies` the repo declares into its `node_modules`, without running them. A repo also chooses its own registry and its own `.pkguard.toml`, so a hostile repo can make its own result look clean. It cannot change anyone else's: cached results belong to one project and its config, and a nested repo cannot take itself out of a scan. Use `--no-audit` to run no package manager at all.
 
 ## Install
 
@@ -71,11 +82,11 @@ Settings checks only read files. The live advisory audit shells out to one tool 
 | Manager | Binary on `PATH` | Audit command | Install |
 |---|---|---|---|
 | npm | `npm` | `npm audit --json` | ships with npm |
-| pnpm | `pnpm` | `pnpm audit --json` | ships with pnpm |
+| pnpm | `pnpm` | `pnpm --config.ignore-pnpmfile=true --config.manage-package-manager-versions=false --config.pm-on-fail=ignore audit --json` | ships with pnpm |
 | yarn Berry | `yarn` | `yarn npm audit --json` | ships with yarn 2+ |
 | bun | `bun` | `bun audit --json` | ships with bun |
 | uv | `uv` | `uv audit --output-format json --frozen` | ships with uv |
-| cargo | `cargo` | `cargo-audit audit --json` | `cargo install cargo-audit --locked` |
+| cargo | `cargo` | `cargo-audit audit --json --file <Cargo.lock>` | `cargo install cargo-audit --locked` |
 | composer | `composer` | `composer audit --format json --locked --no-plugins --no-scripts` | ships with Composer 2.4+ |
 | bundler | `bundle-audit` | `bundle-audit check --format json` | `gem install bundler-audit` |
 | maven | `osv-scanner` | `osv-scanner scan source --format json -L pom.xml` | `brew install osv-scanner` |
@@ -168,7 +179,7 @@ Unknown keys are rejected, so typos fail loudly instead of being ignored. A mist
 
 `managers` limits the scan to the ones it names; a project with none of them is left out, and a name pkguard does not know is a config error. `--jobs` beats `jobs`.
 
-`exclude` and `jobs` are read from the user and scan-root config only. A nested repo cannot take itself out of a scan.
+`managers`, `exclude` and `jobs` are read from the user and scan-root config only. A nested repo cannot take itself out of a scan.
 
 Set `registry` when installs should go through a company proxy; a committed pin that does not match emits `registry.mismatch`. Leave it unset and any pinned registry still passes.
 
@@ -337,7 +348,7 @@ Relying on a safe default instead of pinning it is reported as `info` (`moderate
 
 ## Advisory audits
 
-When the manager's audit tool is present (see [Audit tools](#audit-tools)), pkguard runs it and reports advisories at or above the preset's gate. Results are cached per project for 24 hours; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, so its audit is never cached.
+When the manager's audit tool is present (see [Audit tools](#audit-tools)), pkguard runs it and reports advisories at or above the preset's gate. Results are cached per project for 24 hours; pass `--refresh` or `--no-cache` to bypass. Maven has no lockfile, and a Gradle audit reads the whole build, so neither is cached.
 
 **uv counts differ from `uv audit`.** uv queries several advisory databases and does not merge them, so one vulnerability is listed twice — as its GHSA record, and as the PYSEC record naming that GHSA an alias. pkguard collapses the pair, so its count is the number of vulnerabilities where uv's is the number of database rows. uv also publishes no severity, so every uv advisory reports as `info` and none of them meet a preset gate on severity alone.
 

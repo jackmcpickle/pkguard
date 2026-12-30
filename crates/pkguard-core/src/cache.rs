@@ -1,3 +1,4 @@
+use crate::advisories::isolation::repo_npmrcs;
 use crate::clock::{Clock, SystemClock};
 use crate::findings::Finding;
 use crate::manager::Manager;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// Bumped when the key or the stored shape changes, so older entries miss.
-const KEY_VERSION: &str = "v2";
+const KEY_VERSION: &str = "v3";
 
 /// The cache key for one project's audit.
 ///
@@ -19,7 +20,12 @@ const KEY_VERSION: &str = "v2";
 /// with the same lockfile. The project path keeps repos apart, and the config
 /// files keep apart two repos checked out to the same path in turn, as in CI.
 #[must_use]
-pub fn audit_key(manager: Manager, project_root: &Path, lockfile: &[u8]) -> String {
+pub fn audit_key(
+    manager: Manager,
+    project_root: &Path,
+    lockfile_path: &Path,
+    lockfile: &[u8],
+) -> String {
     let mut hasher = Sha256::new();
     // Length-prefixed, so one field cannot run into the next.
     let mut field = |bytes: &[u8]| {
@@ -31,14 +37,19 @@ pub fn audit_key(manager: Manager, project_root: &Path, lockfile: &[u8]) -> Stri
     let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     field(root.to_string_lossy().as_bytes());
     field(lockfile);
-    for name in manager
+    // osv-scanner reads its config from beside the lockfile, which for an
+    // Xcode project is well below the root.
+    let beside_lockfile = lockfile_path.parent().unwrap_or(project_root);
+    let inputs = manager
         .config_names()
         .iter()
         .chain(manager.audit_input_names())
-    {
-        // An absent file adds nothing; the name keeps two files apart.
-        if let Ok(body) = std::fs::read(project_root.join(name)) {
-            field(name.as_bytes());
+        .flat_map(|name| [project_root.join(name), beside_lockfile.join(name)])
+        .chain(repo_npmrcs(project_root));
+    for path in inputs {
+        // An absent file adds nothing; the path keeps two files apart.
+        if let Ok(body) = std::fs::read(&path) {
+            field(path.to_string_lossy().as_bytes());
             field(&body);
         }
     }
@@ -138,7 +149,7 @@ mod tests {
     fn repo(root: &Path, npmrc: &str) -> String {
         std::fs::create_dir_all(root).unwrap();
         std::fs::write(root.join(".npmrc"), npmrc).unwrap();
-        audit_key(Manager::Npm, root, b"lock")
+        audit_key(Manager::Npm, root, &root.join("package-lock.json"), b"lock")
     }
 
     #[test]
@@ -170,9 +181,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scanner_config_beside_a_nested_lockfile_changes_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("App.xcodeproj/swiftpm");
+        std::fs::create_dir_all(&nested).unwrap();
+        let key = || {
+            audit_key(
+                Manager::SwiftPm,
+                tmp.path(),
+                &nested.join("Package.resolved"),
+                b"lock",
+            )
+        };
+        let before = key();
+        std::fs::write(nested.join("osv-scanner.toml"), "[[IgnoredVulns]]").unwrap();
+        assert_ne!(before, key());
+    }
+
+    #[test]
     fn the_manager_and_lockfile_are_part_of_the_key() {
         let tmp = tempfile::tempdir().unwrap();
-        let key = |manager, lock: &[u8]| audit_key(manager, tmp.path(), lock);
+        let key =
+            |manager, lock: &[u8]| audit_key(manager, tmp.path(), &tmp.path().join("lock"), lock);
         assert_ne!(key(Manager::Npm, b"a"), key(Manager::Npm, b"b"));
         assert_ne!(key(Manager::Npm, b"a"), key(Manager::Bun, b"a"));
     }
