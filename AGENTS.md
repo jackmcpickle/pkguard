@@ -31,9 +31,8 @@ node --test scripts/*.test.mjs scripts/*.test.cjs                          # rel
 - Managers live in one exhaustive `Manager` enum (`crates/pkguard-core/src/manager.rs`); add capabilities there, never in a side table. `Manager::ported()` must track the settings/advisories match arms.
 - Settings checks are organized by check family (`settings/checks/`), not by manager.
 - A manager's config file and format come from `Manager` (`config_format`, `write_target`). Never restate them in a check module.
-- A scan must be safe on an untrusted repo. An audit command that would run repo-supplied code is switched off in `Manager::audit_argv` or `Manager::isolation_env`, and `crates/pkguard/tests/untrusted_repo.rs` proves it.
-- An audit starts from the allowlist in `child_env.rs`, never the inherited environment. A credential may be passed only where the repo cannot redirect it (`advisories/isolation.rs`).
-- When a switch protects against repo config, check that repo config cannot override it, on every supported major of the real tool. The command line usually wins; the environment often does not.
+- A scan must be safe on an untrusted repo. npm, pnpm, yarn, bun and cargo-audit never run in it: `advisories/stage.rs` writes what they need into an empty directory. Do not add a file there, or pass repo text through unparsed, without a reason; `staged_audits_see_only_the_files_pkguard_wrote` pins the list. Do not move an audit back into the repo and block bad config instead: that was tried, and each review found another file the tool reads.
+- A child process starts from the allowlist in `child_env.rs`, never the inherited environment. A credential may be passed only where the repo cannot redirect it.
 - Never write a setting without checking a released version of the tool accepts it. Docs describe unreleased settings, and one unknown key stops yarn and uv from running.
 - The core has exactly two injection seams: `CommandRunner` (subprocesses) and `Clock` (the current date). Anything else that reaches outside the process needs a decision first.
 - The docs domain is pkguard.dev.

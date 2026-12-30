@@ -184,11 +184,10 @@ reads committed settings and runs each manager's own audit.
 **Is it safe to run?**
 Yes. `pkguard scan` never writes files. Writing only happens when you pass
 `--fix`, and `--fix` refuses to run on a dirty git tree unless you add
-`--force`. Use `--fix --dry-run` to preview the changes. The live audit runs
-package managers inside the repo with repo-supplied code (yarn `yarnPath` and
-plugins, pnpm pnpmfiles, Corepack env files, cargo aliases, composer plugins)
-switched off, and without your environment variables or tokens the repo could
-redirect. Pass
+`--force`. Use `--fix --dry-run` to preview the changes. npm, pnpm,
+yarn, bun and cargo-audit run in an empty temporary directory that holds the
+lockfile and little else, so scripts, plugins and hooks in the repo have nothing
+to act on. Audits do not get your environment variables. Pass
 `--no-audit` to run no package manager at all.
 
 **Does it cost anything?**

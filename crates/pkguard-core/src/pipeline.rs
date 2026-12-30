@@ -1,4 +1,4 @@
-use crate::advisories::{run_manager_advisories, AdvisoryOptions};
+use crate::advisories::{run_manager_advisories, AdvisoryError, AdvisoryOptions};
 use crate::apply::ApplyResult;
 use crate::cache::AdvisoryCache;
 use crate::child_env::CommandEnv;
@@ -447,40 +447,54 @@ async fn run_advisories(
             });
             continue;
         }
-        if let Ok(result) =
-            run_manager_advisories(&project.root, manager, runner, cache, advisory_opts).await
+        let error = match run_manager_advisories(
+            &project.root,
+            manager,
+            runner,
+            cache,
+            advisory_opts,
+        )
+        .await
         {
-            outcome.audit = AuditStatus::Audited;
-            findings.extend(result.findings.clone());
-            let _ = events.send(AuditEvent::ManagerFinished {
-                root: project.root.clone(),
-                manager: manager.manager,
-                findings: result.findings,
-                from_cache: result.from_cache,
-                incomplete: false,
-            });
-        } else {
-            outcome.audit = AuditStatus::Incomplete;
-            incomplete = true;
-            // cargo's audit is a separate tool, so `cargo` being on PATH does
-            // not mean the audit can run. Say which one is missing.
-            let missing: Vec<Finding> = manager
+            Ok(result) => {
+                outcome.audit = AuditStatus::Audited;
+                findings.extend(result.findings.clone());
+                let _ = events.send(AuditEvent::ManagerFinished {
+                    root: project.root.clone(),
+                    manager: manager.manager,
+                    findings: result.findings,
+                    from_cache: result.from_cache,
+                    incomplete: false,
+                });
+                continue;
+            }
+            Err(error) => error,
+        };
+        outcome.audit = AuditStatus::Incomplete;
+        incomplete = true;
+        // The binary checked above is not always the one that does the audit.
+        // cargo's is a separate tool, and `yarn` may be Yarn 1. Say what is
+        // missing, or the run just fails.
+        let tool = match error {
+            AdvisoryError::WrongTool(tool) => Some(tool),
+            AdvisoryError::Incomplete => manager
                 .manager
                 .audit_argv()
                 .and_then(|argv| argv.first().copied())
-                .filter(|program| *program != binary && !runner.which(program))
-                .map(|program| missing_binary_finding(&project.root, manager.manager, program))
-                .into_iter()
-                .collect();
-            findings.extend(missing.clone());
-            let _ = events.send(AuditEvent::ManagerFinished {
-                root: project.root.clone(),
-                manager: manager.manager,
-                findings: missing,
-                from_cache: false,
-                incomplete: true,
-            });
-        }
+                .filter(|program| *program != binary && !runner.which(program)),
+        };
+        let missing: Vec<Finding> = tool
+            .map(|tool| missing_binary_finding(&project.root, manager.manager, tool))
+            .into_iter()
+            .collect();
+        findings.extend(missing.clone());
+        let _ = events.send(AuditEvent::ManagerFinished {
+            root: project.root.clone(),
+            manager: manager.manager,
+            findings: missing,
+            from_cache: false,
+            incomplete: true,
+        });
     }
     incomplete
 }
@@ -740,15 +754,6 @@ mod tests {
             }
         }
     }"#;
-
-    const PNPM_AUDIT: [&str; 6] = [
-        "pnpm",
-        "--config.ignore-pnpmfile=true",
-        "--config.manage-package-manager-versions=false",
-        "--config.pm-on-fail=ignore",
-        "audit",
-        "--json",
-    ];
 
     const NPM_CLEAN: &str = r#"{"auditReportVersion": 2, "vulnerabilities": {}}"#;
 
@@ -1014,7 +1019,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         compliant_pnpm_repo(tmp.path(), "app");
         let runner = CannedRunner::new().with(
-            &PNPM_AUDIT,
+            &["pnpm", "audit", "--json"],
             CommandOutput {
                 code: 1,
                 stdout: PNPM_HIGH.into(),
@@ -1045,7 +1050,7 @@ mod tests {
         compliant_pnpm_repo(tmp.path(), "app");
         fs::write(tmp.path().join("app/package-lock.json"), "leftover").unwrap();
         let runner = CannedRunner::new().with(
-            &PNPM_AUDIT,
+            &["pnpm", "audit", "--json"],
             CommandOutput {
                 code: 0,
                 stdout: r#"{"advisories":{}}"#.into(),
@@ -1092,14 +1097,23 @@ mod tests {
     async fn scans_yarn_settings_and_live_audit() {
         let tmp = tempfile::tempdir().unwrap();
         compliant_yarn_repo(tmp.path(), "app");
-        let runner = CannedRunner::new().with(
-            &["yarn", "npm", "audit", "--json"],
-            CommandOutput {
-                code: 1,
-                stdout: YARN_HIGH.into(),
-                stderr: String::new(),
-            },
-        );
+        let runner = CannedRunner::new()
+            .with(
+                &["yarn", "--version"],
+                CommandOutput {
+                    code: 0,
+                    stdout: "4.19.0\n".into(),
+                    stderr: String::new(),
+                },
+            )
+            .with(
+                &["yarn", "npm", "audit", "--json"],
+                CommandOutput {
+                    code: 1,
+                    stdout: YARN_HIGH.into(),
+                    stderr: String::new(),
+                },
+            );
         let events = run_scan(tmp.path(), runner).await;
         let findings: Vec<String> = events
             .iter()
@@ -1172,15 +1186,8 @@ mod tests {
     async fn scans_cargo_settings_and_live_audit() {
         let tmp = tempfile::tempdir().unwrap();
         compliant_cargo_repo(tmp.path(), "app");
-        let lockfile = fs::canonicalize(tmp.path().join("app/Cargo.lock")).unwrap();
         let runner = cargo_on_path().with(
-            &[
-                "cargo-audit",
-                "audit",
-                "--json",
-                "--file",
-                &lockfile.to_string_lossy(),
-            ],
+            &["cargo-audit", "audit", "--json"],
             CommandOutput {
                 code: 1,
                 stdout: CARGO_HIGH.into(),

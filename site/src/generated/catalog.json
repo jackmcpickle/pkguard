@@ -160,9 +160,6 @@
       "binary": "pnpm",
       "auditArgv": [
         "pnpm",
-        "--config.ignore-pnpmfile=true",
-        "--config.manage-package-manager-versions=false",
-        "--config.pm-on-fail=ignore",
         "audit",
         "--json"
       ],

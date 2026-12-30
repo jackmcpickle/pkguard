@@ -199,17 +199,7 @@ impl Manager {
     pub fn audit_argv(self) -> Option<Vec<&'static str>> {
         match self {
             Self::Npm => Some(vec!["npm", "audit", "--json"]),
-            // The repo's `pnpm-workspace.yaml` beats the environment on pnpm
-            // 10, but nothing beats the command line. `--ignore-pnpmfile` as a
-            // flag of its own is rejected by `pnpm audit` there.
-            Self::Pnpm => Some(vec![
-                "pnpm",
-                "--config.ignore-pnpmfile=true",
-                "--config.manage-package-manager-versions=false",
-                "--config.pm-on-fail=ignore",
-                "audit",
-                "--json",
-            ]),
+            Self::Pnpm => Some(vec!["pnpm", "audit", "--json"]),
             Self::Yarn => Some(vec!["yarn", "npm", "audit", "--json"]),
             Self::Bun => Some(vec!["bun", "audit", "--json"]),
             Self::Uv => Some(vec!["uv", "audit", "--output-format", "json", "--frozen"]),
@@ -268,19 +258,26 @@ impl Manager {
         }
     }
 
-    /// Environment that stops this manager running code the scanned repo
-    /// supplies. A scan has to be safe on a repo nobody has reviewed yet.
+    /// True when the audit runs in a directory pkguard makes, holding the
+    /// lockfile and little else, instead of in the repo (`advisories/stage.rs`).
+    #[must_use]
+    pub const fn audit_is_staged(self) -> bool {
+        matches!(
+            self,
+            Self::Npm | Self::Pnpm | Self::Yarn | Self::Bun | Self::Cargo
+        )
+    }
+
+    /// Environment that keeps this manager away from config it should not act
+    /// on, for the audit and for the version probe.
     ///
-    /// - pnpm loads `.pnpmfile.cjs` for every command, and downloads and runs
-    ///   whichever pnpm `packageManager` names from the registry the repo's
-    ///   `.npmrc` names. `audit_argv` turns both off for the audit; these cover
-    ///   the version probe.
-    /// - yarn runs `yarnPath` and `plugins` from `.yarnrc.yml`. Pointing it at
-    ///   a config name that does not exist is the one switch that covers both.
-    ///   The name is random so that a repo cannot supply that file.
-    /// - yarn and pnpm are often Corepack shims, and Corepack reads
-    ///   `.corepack.env` from the repo, which can let `packageManager` name a
+    /// - yarn reads `.yarnrc.yml` from the working directory, every directory
+    ///   above it, and home. Naming a file that does not exist turns all of
+    ///   them off, along with the `yarnPath` and `plugins` they can hold.
+    /// - Corepack reads `.corepack.env`, which can let `packageManager` name a
     ///   script to download and run.
+    /// - composer runs `git` in the repo to guess the root version, and a
+    ///   copied `.git/config` can name programs for git to run.
     #[must_use]
     pub fn isolation_env(self) -> Vec<(String, String)> {
         let fixed = |pairs: &[(&str, &str)]| {
@@ -290,13 +287,8 @@ impl Manager {
                 .collect()
         };
         match self {
-            Self::Pnpm => fixed(&[
-                ("pnpm_config_ignore_pnpmfile", "true"),
-                ("npm_config_ignore_pnpmfile", "true"),
-                ("pnpm_config_pm_on_fail", "ignore"),
-                ("npm_config_manage_package_manager_versions", "false"),
-                ("COREPACK_ENV_FILE", "0"),
-            ]),
+            Self::Npm | Self::Pnpm | Self::Bun => fixed(&[("COREPACK_ENV_FILE", "0")]),
+            Self::Composer => fixed(&[("COMPOSER_ROOT_VERSION", "1.0.0")]),
             Self::Yarn => vec![
                 ("YARN_RC_FILENAME".to_string(), unguessable_name()),
                 ("COREPACK_ENV_FILE".to_string(), "0".to_string()),
@@ -306,17 +298,20 @@ impl Manager {
     }
 
     /// Files besides the lockfile that change what the audit reports: which
-    /// registry it asks and which advisories it leaves out. They are part of
-    /// the advisory cache key, along with `config_names`.
+    /// registry it asks and which advisories it leaves out. Part of the advisory
+    /// cache key, along with `config_names`. Not needed for a staged audit,
+    /// whose key is what was staged.
     #[must_use]
     pub const fn audit_input_names(self) -> &'static [&'static str] {
         match self {
-            Self::Npm | Self::Pnpm | Self::Bun => &[".npmrc", "package.json"],
-            Self::Yarn => &["package.json"],
-            Self::Cargo => &[".cargo/audit.toml"],
             Self::Bundler => &[".bundler-audit.yml"],
             Self::Maven | Self::Gradle | Self::SwiftPm => &["osv-scanner.toml"],
-            Self::Uv
+            Self::Npm
+            | Self::Pnpm
+            | Self::Yarn
+            | Self::Bun
+            | Self::Cargo
+            | Self::Uv
             | Self::Composer
             | Self::Cocoapods
             | Self::Poetry
@@ -408,16 +403,14 @@ impl Manager {
     /// Gradle project into an exit-2 run; a Swift package with only local
     /// dependencies never gets a `Package.resolved` at all.
     ///
-    /// `cargo-audit` without a `Cargo.lock` asks `cargo` to generate one, which
-    /// writes to the repo and brings back the toolchain override that running
-    /// `cargo-audit` directly avoids.
+    /// The lockfile is all a staged audit has to go on.
     ///
     /// Every manager that `audit_appends_lockfile` is one of these: there is
     /// no path to append without a lockfile. Maven is not: osv-scanner reads
     /// its `pom.xml` directly.
     #[must_use]
     pub const fn audit_requires_lockfile(self) -> bool {
-        matches!(self, Self::Gradle | Self::SwiftPm | Self::Cargo)
+        self.audit_is_staged() || matches!(self, Self::Gradle | Self::SwiftPm)
     }
 
     /// True when the audit is osv-scanner, whose exit status 128 means "no
@@ -740,7 +733,7 @@ mod tests {
         assert_eq!(Manager::Gradle.write_target(Path::new("/p")), None);
         assert!(Manager::Gradle.audit_requires_lockfile());
         assert!(!Manager::Gradle.audit_appends_lockfile());
-        assert!(!Manager::Npm.audit_requires_lockfile());
+        assert!(!Manager::Maven.audit_requires_lockfile());
         assert!(Manager::Gradle.ported());
         assert_eq!(
             Manager::Gradle.lockfile_required_message().unwrap(),
@@ -790,17 +783,7 @@ mod tests {
     #[test]
     fn audit_argvs_match_ts_contract() {
         let expect = [
-            (
-                Manager::Pnpm,
-                vec![
-                    "pnpm",
-                    "--config.ignore-pnpmfile=true",
-                    "--config.manage-package-manager-versions=false",
-                    "--config.pm-on-fail=ignore",
-                    "audit",
-                    "--json",
-                ],
-            ),
+            (Manager::Pnpm, vec!["pnpm", "audit", "--json"]),
             (Manager::Yarn, vec!["yarn", "npm", "audit", "--json"]),
             (Manager::Bun, vec!["bun", "audit", "--json"]),
             (

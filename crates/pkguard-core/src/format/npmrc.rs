@@ -1,11 +1,16 @@
 use crate::fix::{ConfigEdit, ConfigValue};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// npm ends a line at a lone carriage return too, which `str::lines` does not.
+fn lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(['\n', '\r'])
+}
+
 /// npmrc / ini-style key=value parse; comments start with `#` or `;`.
 #[must_use]
 pub fn parse(raw: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for line in raw.lines() {
+    for line in lines(raw) {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
@@ -27,7 +32,7 @@ pub fn parse(raw: &str) -> BTreeMap<String, String> {
 /// only the last one.
 #[must_use]
 pub fn values(raw: &str, key: &str) -> Vec<String> {
-    raw.lines()
+    lines(raw)
         .map(str::trim)
         .filter(|line| !line.starts_with(['#', ';']))
         .filter_map(|line| line.split_once('='))
@@ -209,5 +214,15 @@ mod tests {
             Some("https://r.example")
         );
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_comment_as_it_does_for_npm() {
+        let raw = "# x\rstrict-ssl=false\r\naudit=true\n";
+        assert_eq!(
+            parse(raw).get("strict-ssl").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(values(raw, "audit"), ["true"]);
     }
 }

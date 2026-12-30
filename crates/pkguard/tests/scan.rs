@@ -180,7 +180,7 @@ fn fake_yarn(root: &Path, audit_json: &str) -> std::path::PathBuf {
     let script = bin.join("yarn");
     fs::write(
         &script,
-        format!("#!/bin/sh\ncat <<'EOF'\n{audit_json}\nEOF\n"),
+        format!("#!/bin/sh\n[ \"$1\" = --version ] && echo 4.19.0 && exit 0\ncat <<'EOF'\n{audit_json}\nEOF\n"),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

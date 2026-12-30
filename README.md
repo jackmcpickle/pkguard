@@ -39,29 +39,30 @@ A missing binary does not skip settings. You still get the file findings plus a 
 
 ## Scanning repos you do not trust
 
-A scan should be safe on a repo nobody has reviewed. Settings checks only read files. The live audit starts real package managers inside the repo, and several of them run code the repo supplies, so pkguard switches that off:
+A scan should be safe on a repo nobody has reviewed. Settings checks only read files. The live audit starts real package managers, and those take orders from the directory they run in: scripts, plugins, hooks, `.env` files, proxies.
 
-| Manager | What the repo could run | How pkguard stops it |
-|---|---|---|
-| yarn | `yarnPath` and `plugins` in `.yarnrc.yml` | yarn is not shown the file. pkguard passes on `npmRegistryServer`, `npmAuditRegistry`, and the audit ignore lists itself |
-| pnpm | `.pnpmfile.cjs`, and the pnpm version `packageManager` names | both are off on the command line, which `pnpm-workspace.yaml` cannot override |
-| yarn, pnpm through Corepack | a script named by `packageManager`, allowed by a `.corepack.env` in the repo | Corepack does not read the file |
-| cargo | an `audit` alias in `.cargo/config.toml`, or a toolchain inside the repo | `cargo-audit` is run directly, outside the repo, and only when there is a `Cargo.lock`. The repo's `advisories.ignore` still applies; the rest of its `audit.toml` does not |
-| composer | plugins in `vendor/` | `--no-plugins --no-scripts` |
-| git, before `--fix` writes | hooks and filters in a copied `.git/config` | switched off for `git status` |
+So npm, pnpm, yarn, bun and `cargo-audit` never run in the repo. pkguard makes an empty temporary directory, writes only this into it, and removes it afterwards:
 
-### Your credentials
+| Manager | What the audit gets from the repo |
+|---|---|
+| all five | the lockfile |
+| npm, yarn, bun | from `package.json`: name, version, workspaces, dependencies, and overrides. Never scripts |
+| npm, pnpm, bun | the registry, if it is a plain URL |
+| yarn | the registry, the ignored advisories, and a pinned yarn 2 or later |
+| pnpm, cargo | the ignored advisories |
 
-The repo chooses which registry its audit asks, so an audit does not get your environment. It gets a short list of harmless variables such as `PATH`, `HOME`, and certificate paths.
+uv, composer, bundler and osv-scanner run in the repo. Composer runs with `--no-plugins --no-scripts`. Before `--fix` writes, `git status` runs with the repo's hooks, filters, and fetch commands switched off.
 
-- **npm, pnpm, bun:** your `~/.npmrc` works as usual, including variables it refers to such as `${NPM_TOKEN}`. It is withheld when the repo's own config could read or redirect a token: when it expands variables, or sets a proxy, a plain `http://` registry, or certificate options. A committed `.npmrc` holding `${NPM_TOKEN}` counts as that. Put the token in `~/.npmrc` instead.
-- **yarn:** `YARN_NPM_AUTH_TOKEN` is passed on only when the repo names no registry, or when you name one yourself with `YARN_NPM_REGISTRY_SERVER`. Yours beats the repo's.
+**Your credentials.** An audit does not get your environment, only a short list of harmless variables such as `PATH`, `HOME`, and certificate paths.
 
-When a registry turns down an audit that lacks a credential, the run exits `2` rather than reporting a clean project.
+- **npm, pnpm, bun:** your own `~/.npmrc` works as usual, including variables it refers to such as `${NPM_TOKEN}`. It is withheld when the repo's registry is plain `http://`. Tokens in a committed `.npmrc` are not used, so put the token in `~/.npmrc`.
+- **yarn:** set `YARN_NPM_AUTH_TOKEN`. It is passed on when the repo names no registry, or when you name one with `YARN_NPM_REGISTRY_SERVER`, which beats the repo's. `~/.yarnrc.yml` is not read.
 
-### Limits
+When a registry turns down an audit that lacks a credential, or the repo's registry is not a plain URL, the run exits `2` rather than reporting a clean project.
 
-pnpm still downloads any `configDependencies` the repo declares into its `node_modules`, without running them. A repo also chooses its own registry and its own `.pkguard.toml`, so a hostile repo can make its own result look clean. It cannot change anyone else's: cached results belong to one project and its config, and a nested repo cannot take itself out of a scan. Use `--no-audit` to run no package manager at all.
+**Yarn 1 cannot audit a Berry project.** If `yarn` on your `PATH` is 1.x and the project relied on a committed `yarnPath`, use Corepack or install yarn 2 or later. The run exits `2` until then.
+
+**Limits.** A repo chooses its own registry, exceptions, and `.pkguard.toml`, so a hostile repo can make its own result look clean. It cannot change anyone else's: cached results belong to one project and what its audit saw, and a nested repo cannot take itself out of a scan. Use `--no-audit` to run no package manager at all.
 
 ## Install
 
@@ -82,11 +83,11 @@ Settings checks only read files. The live advisory audit shells out to one tool 
 | Manager | Binary on `PATH` | Audit command | Install |
 |---|---|---|---|
 | npm | `npm` | `npm audit --json` | ships with npm |
-| pnpm | `pnpm` | `pnpm --config.ignore-pnpmfile=true --config.manage-package-manager-versions=false --config.pm-on-fail=ignore audit --json` | ships with pnpm |
+| pnpm | `pnpm` | `pnpm audit --json` | ships with pnpm |
 | yarn Berry | `yarn` | `yarn npm audit --json` | ships with yarn 2+ |
 | bun | `bun` | `bun audit --json` | ships with bun |
 | uv | `uv` | `uv audit --output-format json --frozen` | ships with uv |
-| cargo | `cargo` | `cargo-audit audit --json --file <Cargo.lock>` | `cargo install cargo-audit --locked` |
+| cargo | `cargo` | `cargo-audit audit --json` | `cargo install cargo-audit --locked` |
 | composer | `composer` | `composer audit --format json --locked --no-plugins --no-scripts` | ships with Composer 2.4+ |
 | bundler | `bundle-audit` | `bundle-audit check --format json` | `gem install bundler-audit` |
 | maven | `osv-scanner` | `osv-scanner scan source --format json -L pom.xml` | `brew install osv-scanner` |
@@ -120,7 +121,7 @@ pkguard scan . --fix --force       # write even if git is dirty
 
 Exit code `0` means every project passed. `1` means a policy failure, either settings drift or an advisory at or above the preset's gate. `2` means the run was incomplete: an audit failed, a config file could not be used, or no projects were found.
 
-Advisory results are cached per project in the platform cache dir, keyed on its path, lockfile, and config (override with `PKGUARD_CACHE_DIR`).
+Advisory results are cached per project in the platform cache dir, keyed on its path and everything from the repo the audit saw (override with `PKGUARD_CACHE_DIR`).
 
 ## What `--fix` writes
 

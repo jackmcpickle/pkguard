@@ -92,6 +92,8 @@ const PROXIES: &[&str] = &[
     "NPM_CONFIG_PROXY",
     "NPM_CONFIG_HTTPS_PROXY",
     "NPM_CONFIG_NOPROXY",
+    "YARN_HTTP_PROXY",
+    "YARN_HTTPS_PROXY",
 ];
 
 fn listed(name: &str, list: &[&str]) -> bool {

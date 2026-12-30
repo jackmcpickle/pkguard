@@ -1,12 +1,13 @@
 // The parsers are crate-internal: `parse_output` below is the only place a
 // parser is chosen, and reaching one directly bypasses that choice. A caller
 // outside the crate wants `run_manager_advisories`.
-pub(crate) mod isolation;
 pub(crate) mod parse;
+pub(crate) mod stage;
 
-use crate::cache::{audit_key, AdvisoryCache};
+use crate::cache::{audit_key, repo_audit_key, AdvisoryCache};
+use crate::child_env::CommandEnv;
 use crate::discover::DetectedManager;
-use crate::exec::CommandRunner;
+use crate::exec::{CommandOutput, CommandRunner};
 use crate::findings::Finding;
 use crate::manager::Manager;
 use std::path::Path;
@@ -28,6 +29,9 @@ pub enum AdvisoryError {
     /// The audit could not produce a trustworthy result; the run exits 2.
     #[error("advisory audit incomplete")]
     Incomplete,
+    /// The tool on `PATH` cannot run this audit; names the one that can.
+    #[error("{0} not found on PATH")]
+    WrongTool(&'static str),
 }
 
 fn parse_output(
@@ -111,6 +115,54 @@ fn lockfile_arg(path: &Path) -> String {
     }
 }
 
+/// The findings in a finished audit.
+///
+/// npm and pnpm describe a registry that is down, or that wants a login, in
+/// JSON on stdout, which parses as a report with nothing in it. What gives it
+/// away is exit 1, "found vulnerabilities", with none to show. osv-scanner is
+/// the exception: it can find some in another ecosystem's lockfile, which its
+/// parser leaves out.
+fn read_report(
+    manager: Manager,
+    output: &CommandOutput,
+    file_path: &str,
+) -> Result<Vec<Finding>, AdvisoryError> {
+    // Yarn prints one line per advisory, so a clean project prints nothing.
+    if manager == Manager::Yarn && output.code == 0 && output.stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let findings = parse_output(manager, &output.stdout, file_path)?;
+    if output.code == 1 && findings.is_empty() && !manager.audit_is_osv_scanner() {
+        return Err(AdvisoryError::Incomplete);
+    }
+    Ok(findings)
+}
+
+/// Yarn 1 has no `npm audit`. It answers with an error that reads as an empty
+/// report, so it has to be ruled out first. Asked in the directory the audit
+/// will use, because a Corepack shim picks its version there.
+async fn require_modern_yarn(
+    runner: &dyn CommandRunner,
+    env: &CommandEnv,
+    dir: &Path,
+) -> Result<(), AdvisoryError> {
+    let argv = ["yarn", "--version"].map(String::from);
+    let output = runner
+        .run_with_env(&argv, env, dir)
+        .await
+        .map_err(|_| AdvisoryError::Incomplete)?;
+    let major = output
+        .stdout
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok());
+    match major {
+        Some(major) if major >= 2 && output.code == 0 => Ok(()),
+        _ => Err(AdvisoryError::WrongTool("yarn 2 or later")),
+    }
+}
+
 /// Run a manager's own audit command and turn its output into advisories,
 /// serving a cached result when the lockfile digest still matches.
 ///
@@ -133,13 +185,18 @@ pub async fn run_manager_advisories(
         .to_string_lossy()
         .into_owned();
 
+    let plan = stage::plan(
+        manager.manager,
+        project_root,
+        manager.lockfile_path.as_deref(),
+    )?;
     let digest = manager
         .lockfile_path
         .as_deref()
         .filter(|_| manager.manager.audit_is_cacheable())
-        .and_then(|lockfile| {
-            let bytes = std::fs::read(lockfile).ok()?;
-            Some(audit_key(manager.manager, project_root, lockfile, &bytes))
+        .and_then(|lockfile| match plan.inputs() {
+            Some(inputs) => Some(audit_key(manager.manager, project_root, &inputs)),
+            None => repo_audit_key(manager.manager, project_root, lockfile),
         });
 
     if let Some(key) = digest.as_deref() {
@@ -175,10 +232,15 @@ pub async fn run_manager_advisories(
         };
         argv.push(lockfile_arg(lockfile));
     }
-    let isolated = isolation::isolate(manager.manager, project_root)?;
-    argv.extend(isolated.args);
+    argv.extend(plan.args.iter().cloned());
+    let workdir = plan
+        .open(project_root)
+        .map_err(|_| AdvisoryError::Incomplete)?;
+    if manager.manager == Manager::Yarn {
+        require_modern_yarn(runner, &plan.env, &workdir.path).await?;
+    }
     let output = runner
-        .run_with_env(&argv, &isolated.env, &isolated.cwd)
+        .run_with_env(&argv, &plan.env, &workdir.path)
         .await
         .map_err(|_| AdvisoryError::Incomplete)?;
     if output.code == OSV_NO_PACKAGES && manager.manager.audit_is_osv_scanner() {
@@ -192,7 +254,7 @@ pub async fn run_manager_advisories(
     if output.code != 0 && output.code != 1 {
         return Err(AdvisoryError::Incomplete);
     }
-    let findings = parse_output(manager.manager, &output.stdout, &file_path)?;
+    let findings = read_report(manager.manager, &output, &file_path)?;
     if let Some(key) = digest.as_deref() {
         if !opts.no_cache {
             let _ = cache.put(key, &findings);
@@ -289,15 +351,22 @@ mod tests {
             lockfile_path: Some(tmp.path().join("yarn.lock")),
             config_path: None,
         };
-        // No canned answer: only what was asked matters here.
-        let runner = CannedRunner::new();
+        // No answer to the audit itself: only what was asked matters here.
+        let runner = CannedRunner::new().with(
+            &["yarn", "--version"],
+            CommandOutput {
+                code: 0,
+                stdout: "4.19.0\n".into(),
+                stderr: String::new(),
+            },
+        );
         let cache = AdvisoryCache::new(tmp.path().join("cache"));
         let opts = AdvisoryOptions::default();
         let _ = run_manager_advisories(tmp.path(), &manager, &runner, &cache, &opts).await;
 
         assert_eq!(
-            runner.run_calls(),
-            vec![vec![
+            runner.run_calls()[1..],
+            [vec![
                 "yarn",
                 "npm",
                 "audit",
@@ -308,7 +377,7 @@ mod tests {
                 "--exclude=internal-*",
             ]]
         );
-        let env = &runner.run_envs()[0];
+        let env = &runner.run_envs()[1];
         let value = |name: &str| {
             env.set
                 .iter()
@@ -320,6 +389,10 @@ mod tests {
         assert_eq!(value("YARN_NPM_AUDIT_REGISTRY"), Some("https://audit.corp"));
         let rc = value("YARN_RC_FILENAME").unwrap();
         assert!(!tmp.path().join(rc).exists());
+        // The version was asked where the audit runs, and that is not the repo.
+        let dirs = runner.run_dirs();
+        assert_eq!(dirs[0], dirs[1]);
+        assert!(!dirs[0].starts_with(tmp.path()));
     }
 
     /// Composer writes a package's advisories as a list, or as an object when
@@ -359,6 +432,54 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// Printed by npm 11, pnpm 12, bun 1.4 and yarn 4.19 against a registry
+    /// that answers 401, and for a project with nothing wrong.
+    #[test]
+    fn a_failed_audit_is_told_from_a_clean_one() {
+        let read = |manager, code, stdout: &str| {
+            let output = CommandOutput {
+                code,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            };
+            read_report(manager, &output, "lock").map(|findings| findings.len())
+        };
+        for (manager, stdout) in [
+            (
+                Manager::Npm,
+                r#"{"message":"401 Unauthorized - POST https://r/-/npm/v1/security/advisories/bulk","method":"POST","error":{"summary":"","detail":""}}"#,
+            ),
+            (
+                Manager::Pnpm,
+                r#"{"error":{"code":"ERR_PNPM_AUDIT_BAD_RESPONSE","message":"responded with 401"}}"#,
+            ),
+            (Manager::Bun, ""),
+            (Manager::Yarn, ""),
+            (
+                Manager::Yarn,
+                r#"{"type":"error","data":"Command \"npm\" not found."}"#,
+            ),
+        ] {
+            assert!(read(manager, 1, stdout).is_err(), "{manager:?}: {stdout}");
+        }
+        for (manager, stdout) in [
+            (
+                Manager::Npm,
+                r#"{"auditReportVersion":2,"vulnerabilities":{}}"#,
+            ),
+            (Manager::Pnpm, r#"{"advisories":{},"metadata":{}}"#),
+            (Manager::Bun, "{}"),
+            (Manager::Yarn, ""),
+        ] {
+            assert!(matches!(read(manager, 0, stdout), Ok(0)), "{manager:?}");
+        }
+        // Another ecosystem's findings, left out of a Gradle report.
+        assert!(matches!(
+            read(Manager::Gradle, 1, r#"{"results":[]}"#),
+            Ok(0)
+        ));
     }
 
     #[test]
@@ -516,15 +637,8 @@ mod tests {
             lockfile_path: Some(tmp.path().join("Cargo.lock")),
             config_path: None,
         };
-        let lockfile = fs::canonicalize(tmp.path().join("Cargo.lock")).unwrap();
         let runner = CannedRunner::new().with(
-            &[
-                "cargo-audit",
-                "audit",
-                "--json",
-                "--file",
-                &lockfile.to_string_lossy(),
-            ],
+            &["cargo-audit", "audit", "--json"],
             CommandOutput {
                 code: 128,
                 stdout: String::new(),

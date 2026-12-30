@@ -307,13 +307,16 @@ pub(crate) const GIT_FILTERS: [&str; 6] = [
 pub(crate) const GIT_STATUS: [&str; 4] =
     ["git", "status", "--porcelain", "--ignore-submodules=all"];
 
-/// Settings that keep `git status` from running a program a copied repo's
-/// `.git/config` names: the fsmonitor hook, and the filters that clean a
-/// modified file. Passed through the environment because a filter's name can
+/// Settings that keep `git status` from running a program a copied `.git`
+/// brings: hooks, the fsmonitor, the filters that clean a modified file, and
+/// the transport a partial clone fetches missing objects with. Passed through the environment because a filter's name can
 /// hold any character. A file under a real filter, such as Git LFS, may then
 /// look modified; that only asks for `--force`.
 fn git_env(filters: &str) -> CommandEnv {
-    let mut settings = vec![("core.fsmonitor".to_string(), "false")];
+    let mut settings = vec![
+        ("core.fsmonitor".to_string(), "false"),
+        ("core.hooksPath".to_string(), "/dev/null"),
+    ];
     for line in filters.lines() {
         if let Some((filter, _)) = line.rsplit_once('.') {
             settings.push((format!("{filter}.clean"), ""));
@@ -321,7 +324,14 @@ fn git_env(filters: &str) -> CommandEnv {
             settings.push((format!("{filter}.required"), "false"));
         }
     }
-    let mut set = vec![("GIT_CONFIG_COUNT".to_string(), settings.len().to_string())];
+    let mut set = vec![
+        ("GIT_CONFIG_COUNT".to_string(), settings.len().to_string()),
+        ("LC_ALL".to_string(), "C".to_string()),
+        ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+        ("GIT_NO_LAZY_FETCH".to_string(), "1".to_string()),
+        // The same for a git too old to know the line above.
+        ("GIT_ALLOW_PROTOCOL".to_string(), "none".to_string()),
+    ];
     for (index, (key, value)) in settings.into_iter().enumerate() {
         set.push((format!("GIT_CONFIG_KEY_{index}"), key));
         set.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
@@ -349,11 +359,10 @@ async fn dirty_git_root(project: &Project, runner: &dyn CommandRunner) -> Option
         .run_with_env(&GIT_STATUS.map(String::from), &env, root)
         .await
         .ok()?;
-    if output.code == 0 && !output.stdout.trim().is_empty() {
-        Some(root.to_path_buf())
-    } else {
-        None
-    }
+    // A status that failed in a real repo says nothing about the tree, so it
+    // is not clean. A stray `.git` that is no repo has nothing to lose.
+    let failed = output.code != 0 && !output.stderr.contains("not a git repository");
+    (failed || !output.stdout.trim().is_empty()).then(|| root.to_path_buf())
 }
 
 fn is_forbidden_write(file: &Path, root: &Path) -> bool {
@@ -1334,8 +1343,8 @@ mod tests {
     fn every_configured_filter_is_switched_off() {
         let env = git_env("filter.lfs.clean\nfilter.a=b.c.process\n").set;
         let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        assert_eq!(pairs[0], ("GIT_CONFIG_COUNT", "7"));
-        assert_eq!(pairs[1], ("GIT_CONFIG_KEY_0", "core.fsmonitor"));
+        assert_eq!(pairs[0], ("GIT_CONFIG_COUNT", "8"));
+        assert!(pairs.contains(&("GIT_CONFIG_KEY_0", "core.fsmonitor")));
         for key in [
             "filter.lfs.clean",
             "filter.lfs.process",
