@@ -149,7 +149,10 @@ fn projects_table(reports: &[ProjectReport], opts: &RenderOptions) -> String {
             let project = project_name(&report.root, opts).into();
             let audits = audits(report).into();
             if narrow {
-                let result = format!("{result}\n{blocking} blocking\n{advice} advice");
+                let result = format!(
+                    "{result}\n{blocking} blocking\n{advice} advice\n{}",
+                    policy(report)
+                );
                 return vec![project, Cell::styled(result, style), audits];
             }
             vec![
@@ -666,6 +669,19 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
                 assert!(shown <= width, "{shown} > {width}: {line}");
             }
         }
+    }
+
+    /// Otherwise nothing says why one project is held to more than another.
+    #[test]
+    fn a_narrow_terminal_still_names_the_policy() {
+        let mut app = report("app", vec![]);
+        app.preset = Preset::Strict;
+        app.config_sources = vec!["/scan/app/.pkguard.toml".into()];
+        let text = show_width(&[app], Some(60));
+        assert!(
+            text.contains("strict") && text.contains(".pkguard.toml"),
+            "{text}"
+        );
     }
 
     #[test]
