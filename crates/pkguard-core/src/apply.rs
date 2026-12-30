@@ -7,6 +7,7 @@ use crate::exec::CommandRunner;
 use crate::findings::Finding;
 use crate::fix::{ConfigEdit, ConfigFormat, ConfigValue, SettingsFix};
 use crate::format::{self, EditError};
+use crate::maven::redact_url;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::collections::BTreeMap;
@@ -479,8 +480,9 @@ fn changes_for(
                 project_root: project_root.to_path_buf(),
                 file: file.to_path_buf(),
                 setting: edit.key().to_string(),
-                current,
-                next,
+                // For people and logs, never for the file itself.
+                current: redact_url(&current),
+                next: redact_url(&next),
             })
         })
         .collect()

@@ -6,6 +6,7 @@
 use crate::render::{self, RenderOptions};
 use pkguard_core::apply::{preview_fix, ApplyResult, Blocked, PlannedChange};
 use pkguard_core::findings::Finding;
+use pkguard_core::maven::redact_url;
 use pkguard_core::pipeline::{ManagerOutcome, ScanSummary};
 use pkguard_core::policy::{fails_gate, Preset};
 use serde_json::{json, Value};
@@ -176,6 +177,17 @@ fn project_json(report: &ProjectReport) -> Value {
 
 fn finding_json(reported: &ReportedFinding) -> Value {
     let mut value = json!(reported.finding);
+    // `--fix` can copy a registry the project already uses, password and all.
+    if let Some(edits) = value
+        .pointer_mut("/fix/edits")
+        .and_then(Value::as_array_mut)
+    {
+        for text in edits.iter_mut().filter_map(|edit| edit.get_mut("value")) {
+            if let Some(url) = text.as_str().map(redact_url) {
+                *text = url.into();
+            }
+        }
+    }
     value["blocking"] = json!(reported.blocking);
     if !reported.changes.is_empty() {
         value["changes"] = reported

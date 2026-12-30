@@ -43,6 +43,43 @@ fn a_repair_fix_would_refuse_is_not_promised() {
     }
 }
 
+/// A registry one manager uses is offered to the others, and scans end up in CI
+/// logs. The file still gets the working URL.
+#[test]
+fn a_password_in_a_registry_url_is_written_but_never_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join("package.json"), "{}").unwrap();
+    fs::write(dir.join("package-lock.json"), "{}").unwrap();
+    fs::write(dir.join("pnpm-lock.yaml"), "x").unwrap();
+    fs::write(
+        dir.join(".npmrc"),
+        "registry=https://user:s3cret@npm.corp/\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = scan_cmd(tmp.path(), tmp.path())
+            .arg("--no-audit")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    for args in [
+        &[][..],
+        &["--format", "json"],
+        &["--fix", "--dry-run"],
+        &["--fix", "--force", "--format", "json"],
+    ] {
+        let shown = run(args);
+        assert!(shown.contains("https://npm.corp/"), "{args:?}: {shown}");
+        assert!(!shown.contains("s3cret"), "{args:?}: {shown}");
+    }
+    let written = fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap();
+    assert!(written.contains("user:s3cret@npm.corp"), "{written}");
+}
+
 /// `human` was the name of the old text format. Scripts that pass it get the
 /// table rather than an error.
 #[test]

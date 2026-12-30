@@ -277,6 +277,13 @@ fn fix(reported: &ReportedFinding) -> String {
     if let Some(version) = &reported.finding.fix_version {
         return printable(&format!("upgrade to {version}"));
     }
+    // Which version is installed is not looked up on a `--no-audit` scan, so
+    // there is no change to show, though `--fix` would make one.
+    let node_pin =
+        reported.finding.code == "pm.unpinned" && reported.finding.path.ends_with("package.json");
+    if node_pin && reported.changes.is_empty() {
+        return "pin a version, or --fix pins the installed one".to_string();
+    }
     if reported.changes.is_empty() {
         return "by hand".to_string();
     }
@@ -571,6 +578,26 @@ Next: --fix repairs 1 of 1 blocking. Add --dry-run to preview.
         assert!(!text.contains("Next:"), "{text}");
         let text = show(&[report("app", vec![advisory("left-pad", None)])]);
         assert_eq!(row(&text, "GHSA-1")[4], "by hand");
+    }
+
+    #[test]
+    fn an_unpinned_node_manager_is_not_called_a_job_by_hand() {
+        let pin = |path: &str| {
+            let text = show(&[report(
+                "app",
+                vec![Finding {
+                    path: path.into(),
+                    ..finding("pm.unpinned", Severity::High)
+                }],
+            )]);
+            row(&text, "pm.unpinned")[4].clone()
+        };
+        assert!(pin("/scan/app/package.json").contains("--fix"));
+        // Gradle's wrapper, which `--fix` never writes.
+        assert_eq!(
+            pin("/scan/app/gradle/wrapper/gradle-wrapper.properties"),
+            "by hand"
+        );
     }
 
     #[test]
